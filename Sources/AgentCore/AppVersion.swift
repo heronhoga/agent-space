@@ -1,7 +1,7 @@
 import Foundation
 
 public struct AppVersion: Equatable, Sendable {
-    public static let defaultShortVersion = "1.0.0"
+    public static let defaultShortVersion = "1.0.1"
     public static let defaultBuildNumber = "1"
 
     public let shortVersion: String

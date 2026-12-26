@@ -156,7 +156,7 @@ func runCoreChecks(tempDir: URL) throws {
     )
 
     // Verify AppVersion resolution from fallback and from an enclosing .app Info.plist (including via symlink).
-    try check(AppVersion.defaultShortVersion == "1.0.0", "Default version starts at 1.0.0")
+    try check(AppVersion.defaultShortVersion == "1.0.1", "Default version is 1.0.1")
     try check(AppVersion.current.shortDisplay == "v\(AppVersion.defaultShortVersion)", "AppVersion shortDisplay formats as vX.Y.Z")
     let fakeBundle = tempDir.appendingPathComponent("TestApp.app", isDirectory: true)
     let fakeContents = fakeBundle.appendingPathComponent("Contents", isDirectory: true)
@@ -178,7 +178,273 @@ func runCoreChecks(tempDir: URL) throws {
         "AppVersion resolves enclosing Info.plist through CLI symlink (\(resolvedFromSymlink.fullDisplay))"
     )
 
-    print("[PASS] Core parsers (Antigravity, Claude Code, OpenAI Codex), GitBranchResolver, AppVersion, and EventStore verified")
+    // Verify ProcessScanner deduplication (wrapper + child, same TTY, distinct TTYs, session hint extraction).
+    let wrapperProc = LiveAgentProcess(
+        pid: 1000,
+        ppid: 900,
+        tty: "ttys003",
+        stateFlags: "S+",
+        cpuPercent: 0.4,
+        provider: .openai,
+        commandLine: "node /opt/homebrew/bin/codex",
+        cwd: "/Users/hoga/Documents/projects/demo",
+        terminalApp: "Zed"
+    )
+    let childProc = LiveAgentProcess(
+        pid: 1001,
+        ppid: 1000,
+        tty: "ttys003",
+        stateFlags: "S+",
+        cpuPercent: 3.2,
+        provider: .openai,
+        commandLine: "/opt/homebrew/lib/codex/codex",
+        cwd: "/Users/hoga/Documents/projects/demo",
+        terminalApp: "Zed"
+    )
+    let distinctTTYProc = LiveAgentProcess(
+        pid: 1002,
+        ppid: 905,
+        tty: "ttys005",
+        stateFlags: "S+",
+        cpuPercent: 0.8,
+        provider: .openai,
+        commandLine: "/opt/homebrew/lib/codex/codex",
+        cwd: "/Users/hoga/Documents/projects/demo",
+        terminalApp: "Zed"
+    )
+    let dedupedProcs = ProcessScanner.deduplicateProcesses([wrapperProc, childProc, distinctTTYProc])
+    try check(dedupedProcs.count == 2, "Wrapper+child collapse to 1 while separate TTY stays 2 (got \(dedupedProcs.count))")
+    try check(
+        dedupedProcs.first(where: { $0.tty == "ttys003" })?.cpuPercent ?? 0 > 3.5,
+        "Collapsed parent+child aggregates CPU percent"
+    )
+
+    let sameTTYBg = LiveAgentProcess(
+        pid: 2001,
+        ppid: 900,
+        tty: "ttys009",
+        stateFlags: "S",
+        cpuPercent: 0.2,
+        provider: .aider,
+        commandLine: "python3 /usr/local/bin/aider",
+        cwd: "/Users/hoga/Documents/projects/demo",
+        terminalApp: "iTerm2"
+    )
+    let sameTTYFg = LiveAgentProcess(
+        pid: 2002,
+        ppid: 901,
+        tty: "ttys009",
+        stateFlags: "S+",
+        cpuPercent: 1.5,
+        provider: .aider,
+        commandLine: "python3 /usr/local/bin/aider",
+        cwd: "/Users/hoga/Documents/projects/demo",
+        terminalApp: "iTerm2"
+    )
+    let dedupedSameTTY = ProcessScanner.deduplicateProcesses([sameTTYBg, sameTTYFg])
+    try check(dedupedSameTTY.count == 1 && dedupedSameTTY[0].pid == 2002, "Same-TTY same-provider collapses to foreground process")
+
+    try check(
+        ProcessScanner.extractSessionIDHint(
+            fromPathOrArgs: "node /Users/hoga/.gemini/antigravity-cli/brain/9f755644-5363-460d-8ae5-a13408f1a9fa/verify.mjs",
+            provider: .antigravity
+        ) == "agy-9f755644-5363-460d-8ae5-a13408f1a9fa",
+        "Extracts Antigravity session ID hint from descendant script path"
+    )
+    try check(
+        ProcessScanner.extractSessionIDHint(
+            fromPathOrArgs: "/Users/hoga/.claude/projects/-Users-hoga-app/subagents/agent-123.jsonl",
+            provider: .claude
+        ) == nil,
+        "Ignores Claude subagent sidechain path for session ID hint"
+    )
+
+    // Verify Antigravity workspace voting picks edited project root over initial parent directory read.
+    let currentRepoRoot = FileManager.default.currentDirectoryPath
+    let parentContainer = URL(fileURLWithPath: currentRepoRoot).deletingLastPathComponent().path
+    let multiPathTranscript = tempDir.appendingPathComponent("agy-multipath.jsonl")
+    let multiPathLines = [
+        #"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-26T02:29:29Z","content":"<USER_REQUEST>\nBuild landing page\n</USER_REQUEST>"}"#,
+        #"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-26T02:29:35Z","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"ls \#(parentContainer)\""}}]}"#,
+        #"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-26T02:29:36Z","content":"ok"}"#,
+        #"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-26T02:29:40Z","model":"gemini-4-neon-high","tool_calls":[{"name":"write_file","args":{"Path":"\"\#(currentRepoRoot)/Sources/AgentCore/ProcessScanner.swift\""}},{"name":"edit_file","args":{"Path":"\"\#(currentRepoRoot)/Sources/AgentCore/AgentCoordinator.swift\""}}]}"#
+    ].joined(separator: "\n")
+    try multiPathLines.write(to: multiPathTranscript, atomically: true, encoding: .utf8)
+    let multiParsed = try TranscriptParsers.parseAntigravityTranscript(
+        url: multiPathTranscript,
+        conversationID: "conv-landing",
+        modificationDate: Date()
+    )
+    try check(
+        multiParsed?.workspacePath == currentRepoRoot,
+        "Workspace inference prefers edited project directory over initial parent directory (got \(multiParsed?.workspacePath ?? "nil"), expected \(currentRepoRoot))"
+    )
+
+    // Verify Claude scanner skips subagents/ sidechain transcripts.
+    let dedupHome = tempDir.appendingPathComponent("dedup-home", isDirectory: true)
+    let claudeProjDir = dedupHome.appendingPathComponent(".claude/projects/-Users-hoga-app", isDirectory: true)
+    let claudeSubDir = claudeProjDir.appendingPathComponent("main-sess/subagents", isDirectory: true)
+    try FileManager.default.createDirectory(at: claudeSubDir, withIntermediateDirectories: true)
+    try claudeLines.write(to: claudeProjDir.appendingPathComponent("main-sess.jsonl"), atomically: true, encoding: .utf8)
+    let sidechainLines = #"{"type":"user","isSidechain":true,"sessionId":"main-sess","cwd":"/Users/hoga/Documents/projects/billing","timestamp":"2026-12-26T02:30:00Z","message":{"role":"user","content":"Subagent task"}}"#
+    try sidechainLines.write(to: claudeSubDir.appendingPathComponent("agent-sub1.jsonl"), atomically: true, encoding: .utf8)
+    let claudeScan = TranscriptParsers(homeDirectory: dedupHome).scanClaude()
+    try check(claudeScan.sessions.count == 1, "Claude scanner skips subagents/ sidechain JSONL (got \(claudeScan.sessions.count))")
+
+    // Verify AgentCoordinator prevents 2-agents-in-1-terminal split across parent-dir, nil-workspace,
+    // and cross-repo Antigravity cases while preserving 1-to-1 matching for 2 real terminals.
+    let agyBrainDir1 = dedupHome.appendingPathComponent(".gemini/antigravity-cli/brain/9f755644-5363-460d-8ae5-a13408f1a9fa/.system_generated/logs", isDirectory: true)
+    try FileManager.default.createDirectory(at: agyBrainDir1, withIntermediateDirectories: true)
+    let parentOnlyLines = [
+        #"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-26T02:29:29Z","content":"<USER_REQUEST>\nBuild landing page\n</USER_REQUEST>"}"#,
+        #"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-26T02:29:35Z","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"ls /Users/hoga/Documents/projects\""}}]}"#
+    ].joined(separator: "\n")
+    try parentOnlyLines.write(to: agyBrainDir1.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+    let singleTerminalProc = LiveAgentProcess(
+        pid: 38205,
+        ppid: 38192,
+        tty: "ttys003",
+        stateFlags: "S+",
+        cpuPercent: 4.1,
+        provider: .antigravity,
+        commandLine: "agy",
+        cwd: "/Users/hoga/Documents/projects/agent-space-landing-page",
+        terminalApp: "Zed"
+    )
+    let dedupCoord = AgentCoordinator(
+        eventStore: AgentEventStore(baseDirectory: dedupHome.appendingPathComponent(".agentspace", isDirectory: true)),
+        transcriptParsers: TranscriptParsers(homeDirectory: dedupHome),
+        processProvider: { [singleTerminalProc] }
+    )
+    let singleTermSnap = dedupCoord.discoverNow(includeProcessScan: true)
+    let agySessionsSingle = singleTermSnap.sessions.filter { $0.provider == .antigravity }
+    try check(
+        agySessionsSingle.count == 1,
+        "1 terminal with parent-dir transcript workspace produces 1 Antigravity session, not 2 (got \(agySessionsSingle.count))"
+    )
+    try check(
+        agySessionsSingle.first?.pid == 38205 && agySessionsSingle.first?.tty == "ttys003" && agySessionsSingle.first?.title == "agent-space-landing-page",
+        "Matched session carries PID, TTY, and refined title (pid=\(String(describing: agySessionsSingle.first?.pid)), title=\(agySessionsSingle.first?.title ?? "nil"))"
+    )
+
+    // Add a second real terminal in the exact same workspace + second active transcript -> 2 distinct 1-to-1 sessions.
+    let agyBrainDir2 = dedupHome.appendingPathComponent(".gemini/antigravity-cli/brain/aaaaaaaa-1111-2222-3333-444444444444/.system_generated/logs", isDirectory: true)
+    try FileManager.default.createDirectory(at: agyBrainDir2, withIntermediateDirectories: true)
+    let nilWorkspaceLines = [
+        #"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-26T02:35:00Z","content":"<USER_REQUEST>\nExplain architecture\n</USER_REQUEST>"}"#,
+        #"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-26T02:35:02Z","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"git status\""}}]}"#
+    ].joined(separator: "\n")
+    try nilWorkspaceLines.write(to: agyBrainDir2.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+    let secondTerminalProc = LiveAgentProcess(
+        pid: 39020,
+        ppid: 38965,
+        tty: "ttys005",
+        stateFlags: "S+",
+        cpuPercent: 1.9,
+        provider: .antigravity,
+        commandLine: "agy",
+        cwd: "/Users/hoga/Documents/projects/agent-space-landing-page",
+        terminalApp: "Zed"
+    )
+    let twoTermCoord = AgentCoordinator(
+        eventStore: AgentEventStore(baseDirectory: dedupHome.appendingPathComponent(".agentspace", isDirectory: true)),
+        transcriptParsers: TranscriptParsers(homeDirectory: dedupHome),
+        processProvider: { [singleTerminalProc, secondTerminalProc] }
+    )
+    let twoTermSnap = twoTermCoord.discoverNow(includeProcessScan: true)
+    let agySessionsTwo = twoTermSnap.sessions.filter { $0.provider == .antigravity }
+    try check(agySessionsTwo.count == 2, "2 real terminals with 2 active transcripts produce 2 sessions (got \(agySessionsTwo.count))")
+    let boundPIDs = Set(agySessionsTwo.compactMap { $0.pid })
+    try check(boundPIDs == Set([38205, 39020]), "Each terminal PID is bound 1-to-1 to a distinct session (got \(boundPIDs))")
+
+    // Verify active-first matching + orphan CLI demotion:
+    // 1 terminal running 1 new `agy` (nil workspace, hot CPU) alongside an older completed session
+    // AND an interrupted/orphaned active transcript in the same repo MUST report only 1 running agent.
+    let orphanHome = tempDir.appendingPathComponent("orphan-home", isDirectory: true)
+    let oldDoneDir = orphanHome.appendingPathComponent(".gemini/antigravity-cli/brain/11111111-aaaa-bbbb-cccc-000000000001/.system_generated/logs", isDirectory: true)
+    let interruptedDir = orphanHome.appendingPathComponent(".gemini/antigravity-cli/brain/22222222-aaaa-bbbb-cccc-000000000002/.system_generated/logs", isDirectory: true)
+    let brandNewDir = orphanHome.appendingPathComponent(".gemini/antigravity-cli/brain/33333333-aaaa-bbbb-cccc-000000000003/.system_generated/logs", isDirectory: true)
+    for d in [oldDoneDir, interruptedDir, brandNewDir] {
+        try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+    }
+    let oldDoneFile = oldDoneDir.appendingPathComponent("transcript.jsonl")
+    let oldDoneLines = [
+        #"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-26T02:20:00Z","content":"<USER_REQUEST>\nPrevious finished task\n</USER_REQUEST>"}"#,
+        #"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-26T02:20:05Z","model":"gemini-4-neon-high","tool_calls":[{"name":"edit_file","args":{"Path":"\"\#(currentRepoRoot)/README.md\""}}]}"#,
+        #"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-26T02:20:06Z","content":"ok"}"#,
+        #"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-26T02:20:10Z","model":"gemini-4-neon-high","content":"All done."}"#
+    ].joined(separator: "\n")
+    try oldDoneLines.write(to: oldDoneFile, atomically: true, encoding: .utf8)
+    // Backdate completed transcript by 5 minutes.
+    try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-300)], ofItemAtPath: oldDoneFile.path)
+
+    let interruptedFile = interruptedDir.appendingPathComponent("transcript.jsonl")
+    let interruptedLines = [
+        #"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-26T02:30:00Z","content":"<USER_REQUEST>\nInterrupted earlier turn\n</USER_REQUEST>"}"#,
+        #"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-26T02:30:02Z","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"swift build\""}}]}"#
+    ].joined(separator: "\n")
+    try interruptedLines.write(to: interruptedFile, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-40)], ofItemAtPath: interruptedFile.path)
+
+    let brandNewFile = brandNewDir.appendingPathComponent("transcript.jsonl")
+    let brandNewLines = [
+        #"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-26T02:35:00Z","content":"<USER_REQUEST>\nCurrent active turn\n</USER_REQUEST>"}"#,
+        #"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-26T02:35:01Z","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"ls -la\""}}]}"#
+    ].joined(separator: "\n")
+    try brandNewLines.write(to: brandNewFile, atomically: true, encoding: .utf8)
+
+    let hotSingleProc = LiveAgentProcess(
+        pid: 41001,
+        ppid: 40000,
+        tty: "ttys003",
+        stateFlags: "S+",
+        cpuPercent: 5.2,
+        provider: .antigravity,
+        commandLine: "agy",
+        cwd: currentRepoRoot,
+        terminalApp: "Zed"
+    )
+    let orphanCoord = AgentCoordinator(
+        eventStore: AgentEventStore(baseDirectory: orphanHome.appendingPathComponent(".agentspace", isDirectory: true)),
+        transcriptParsers: TranscriptParsers(homeDirectory: orphanHome),
+        processProvider: { [hotSingleProc] }
+    )
+    let orphanSnap = orphanCoord.discoverNow(includeProcessScan: true)
+    let runningNow = orphanSnap.sessions.filter { $0.status == .inProgress || $0.status == .needsInput }
+    try check(
+        runningNow.count == 1,
+        "1 live terminal never shows 2 running agents even with old completed + interrupted transcripts (got \(runningNow.count))"
+    )
+    try check(
+        runningNow.first?.id == "agy-33333333-aaaa-bbbb-cccc-000000000003" && runningNow.first?.pid == 41001,
+        "Live PID binds to newest active turn rather than resurrecting old completed turn (got \(runningNow.first?.id ?? "nil"))"
+    )
+
+    // Verify TerminalFocuser workspace-window matching for multi-window Zed / IDEs.
+    try check(
+        TerminalFocuser.supportsWorkspaceWindowFocus(appName: "Zed", bundleIdentifier: "dev.zed.Zed") == true,
+        "Zed supports direct workspace window focus"
+    )
+    try check(
+        TerminalFocuser.supportsWorkspaceWindowFocus(appName: "Terminal", bundleIdentifier: "com.apple.Terminal") == false,
+        "Standalone Terminal does not open duplicate folder window"
+    )
+    try check(
+        TerminalFocuser.windowTitleMatchesWorkspace("agent-space — README.md", workspaceName: "agent-space") == true,
+        "Window title matches exact Zed workspace name"
+    )
+    try check(
+        TerminalFocuser.windowTitleMatchesWorkspace("agent-space-landing-page — App.vue", workspaceName: "agent-space") == false,
+        "Window title 'agent-space-landing-page' does not falsely match 'agent-space'"
+    )
+    try check(
+        TerminalFocuser.windowTitleMatchesWorkspace("agent-space-landing-page — App.vue", workspaceName: "agent-space-landing-page") == true,
+        "Window title matches 'agent-space-landing-page' workspace"
+    )
+
+    print("[PASS] Core parsers (Antigravity, Claude Code, OpenAI Codex), ProcessScanner dedup, AgentCoordinator matching, TerminalFocuser, GitBranchResolver, AppVersion, and EventStore verified")
 }
 
 @MainActor

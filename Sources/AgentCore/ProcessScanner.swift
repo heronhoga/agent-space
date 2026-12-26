@@ -11,6 +11,31 @@ public struct LiveAgentProcess: Sendable {
     public var commandLine: String
     public var cwd: String?
     public var terminalApp: String?
+    public var sessionIDHint: String?
+
+    public init(
+        pid: Int32,
+        ppid: Int32,
+        tty: String?,
+        stateFlags: String,
+        cpuPercent: Double,
+        provider: AgentProvider,
+        commandLine: String,
+        cwd: String?,
+        terminalApp: String?,
+        sessionIDHint: String? = nil
+    ) {
+        self.pid = pid
+        self.ppid = ppid
+        self.tty = tty
+        self.stateFlags = stateFlags
+        self.cpuPercent = cpuPercent
+        self.provider = provider
+        self.commandLine = commandLine
+        self.cwd = cwd
+        self.terminalApp = terminalApp
+        self.sessionIDHint = sessionIDHint
+    }
 }
 
 public struct ProcessScanner {
@@ -27,11 +52,16 @@ public struct ProcessScanner {
     public init() {}
 
     public func scanRunningProcesses() -> [LiveAgentProcess] {
-        guard let psOutput = runCommand("/bin/ps", arguments: ["-axo", "pid=,ppid=,tty=,stat=,pcpu=,comm=,args="]) else {
-            return []
+        scanRunningProcessesWithStatus().processes
+    }
+
+    public func scanRunningProcessesWithStatus() -> (processes: [LiveAgentProcess], succeeded: Bool) {
+        guard let psOutput = runCommand("/bin/ps", arguments: ["-axww", "-o", "pid=,ppid=,tty=,stat=,pcpu=,comm=,args="]) else {
+            return ([], false)
         }
 
         var table: [Int32: RawProc] = [:]
+        var childrenByPPID: [Int32: [Int32]] = [:]
         var matched: [(proc: RawProc, provider: AgentProvider)] = []
         let selfPID = ProcessInfo.processInfo.processIdentifier
 
@@ -47,24 +77,34 @@ public struct ProcessScanner {
             if pid == selfPID { continue }
             let tty = String(parts[2])
             let stat = String(parts[3])
+            if stat.contains("Z") { continue }
             let cpu = Double(parts[4]) ?? 0.0
             let comm = String(parts[5])
             let args = parts.count >= 7 ? String(parts[6]) : comm
 
             let proc = RawProc(pid: pid, ppid: ppid, tty: tty, stat: stat, cpu: cpu, comm: comm, args: args)
             table[pid] = proc
+            childrenByPPID[ppid, default: []].append(pid)
 
             if let provider = classifyAgentProcess(comm: comm, args: args) {
                 matched.append((proc, provider))
             }
         }
 
-        guard !matched.isEmpty else { return [] }
+        guard !matched.isEmpty else { return ([], true) }
 
-        return matched.map { entry in
+        let parentLookup: [Int32: Int32] = table.mapValues { $0.ppid }
+
+        let rawLive: [LiveAgentProcess] = matched.map { entry in
             let ttyVal = (entry.proc.tty == "??" || entry.proc.tty.isEmpty) ? nil : entry.proc.tty
             let termApp = resolveTerminalAncestor(startPPID: entry.proc.ppid, table: table)
             let cwd = resolveWorkingDirectory(pid: entry.proc.pid)
+            let hint = resolveSessionIDHint(
+                pid: entry.proc.pid,
+                provider: entry.provider,
+                table: table,
+                childrenByPPID: childrenByPPID
+            )
             return LiveAgentProcess(
                 pid: entry.proc.pid,
                 ppid: entry.proc.ppid,
@@ -74,26 +114,291 @@ public struct ProcessScanner {
                 provider: entry.provider,
                 commandLine: entry.proc.args,
                 cwd: cwd,
-                terminalApp: termApp
+                terminalApp: termApp,
+                sessionIDHint: hint
             )
+        }
+
+        return (Self.deduplicateProcesses(rawLive, parentLookup: parentLookup), true)
+    }
+
+    /// Collapses duplicate agent processes that belong to the same terminal session:
+    /// 1. Wrapper/launcher + child process of the same provider (e.g. `node codex` -> native `codex`,
+    ///    forked Python workers for `aider`, or nested CLI invocations).
+    /// 2. Multiple processes of the same provider attached to the same interactive TTY.
+    public static func deduplicateProcesses(
+        _ processes: [LiveAgentProcess],
+        parentLookup: [Int32: Int32] = [:]
+    ) -> [LiveAgentProcess] {
+        guard processes.count > 1 else { return processes }
+
+        var fullParentMap = parentLookup
+        for p in processes where fullParentMap[p.pid] == nil {
+            fullParentMap[p.pid] = p.ppid
+        }
+
+        var byPID: [Int32: LiveAgentProcess] = [:]
+        for p in processes {
+            byPID[p.pid] = p
+        }
+
+        // Step 1: Collapse descendant agent processes into their outermost matched ancestor of the same provider.
+        var collapsedByRoot: [Int32: LiveAgentProcess] = [:]
+        var rootOrder: [Int32] = []
+
+        for proc in processes {
+            var rootPID = proc.pid
+            var cursor = proc.ppid
+            var visited: Set<Int32> = [proc.pid]
+            for _ in 0..<24 {
+                guard cursor > 1, !visited.contains(cursor) else { break }
+                visited.insert(cursor)
+                if let ancestor = byPID[cursor], ancestor.provider == proc.provider {
+                    rootPID = ancestor.pid
+                }
+                guard let nextParent = fullParentMap[cursor] else { break }
+                cursor = nextParent
+            }
+
+            if var existing = collapsedByRoot[rootPID] {
+                if proc.pid != rootPID {
+                    existing.cpuPercent += proc.cpuPercent
+                    if existing.tty == nil { existing.tty = proc.tty }
+                    if existing.cwd == nil { existing.cwd = proc.cwd }
+                    if existing.terminalApp == nil { existing.terminalApp = proc.terminalApp }
+                    if existing.sessionIDHint == nil { existing.sessionIDHint = proc.sessionIDHint }
+                    if proc.stateFlags.contains("+") && !existing.stateFlags.contains("+") {
+                        existing.stateFlags = proc.stateFlags
+                    }
+                    collapsedByRoot[rootPID] = existing
+                }
+            } else if let rootProc = byPID[rootPID] {
+                var merged = rootProc
+                if proc.pid != rootPID {
+                    merged.cpuPercent += proc.cpuPercent
+                    if merged.tty == nil { merged.tty = proc.tty }
+                    if merged.cwd == nil { merged.cwd = proc.cwd }
+                    if merged.terminalApp == nil { merged.terminalApp = proc.terminalApp }
+                    if merged.sessionIDHint == nil { merged.sessionIDHint = proc.sessionIDHint }
+                    if proc.stateFlags.contains("+") && !merged.stateFlags.contains("+") {
+                        merged.stateFlags = proc.stateFlags
+                    }
+                }
+                collapsedByRoot[rootPID] = merged
+                rootOrder.append(rootPID)
+            }
+        }
+
+        let afterTreeCollapse = rootOrder.compactMap { collapsedByRoot[$0] }
+        guard afterTreeCollapse.count > 1 else { return afterTreeCollapse }
+
+        // Step 2: Collapse any remaining processes sharing the exact same non-nil TTY and provider.
+        struct TTYProviderKey: Hashable {
+            let tty: String
+            let provider: AgentProvider
+        }
+
+        var groupedByTTY: [TTYProviderKey: [LiveAgentProcess]] = [:]
+        var result: [LiveAgentProcess] = []
+        var emittedKeys: Set<TTYProviderKey> = []
+
+        for proc in afterTreeCollapse {
+            if let tty = proc.tty, !tty.isEmpty {
+                let key = TTYProviderKey(tty: tty, provider: proc.provider)
+                groupedByTTY[key, default: []].append(proc)
+            }
+        }
+
+        for proc in afterTreeCollapse {
+            guard let tty = proc.tty, !tty.isEmpty else {
+                result.append(proc)
+                continue
+            }
+            let key = TTYProviderKey(tty: tty, provider: proc.provider)
+            guard emittedKeys.insert(key).inserted,
+                  let group = groupedByTTY[key],
+                  !group.isEmpty else {
+                continue
+            }
+            if group.count == 1 {
+                result.append(group[0])
+                continue
+            }
+
+            let sorted = group.sorted { lhs, rhs in
+                let lhsFg = lhs.stateFlags.contains("+")
+                let rhsFg = rhs.stateFlags.contains("+")
+                if lhsFg != rhsFg { return lhsFg }
+                if lhs.cpuPercent != rhs.cpuPercent { return lhs.cpuPercent > rhs.cpuPercent }
+                return lhs.pid < rhs.pid
+            }
+
+            var canonical = sorted[0]
+            for extra in sorted.dropFirst() {
+                canonical.cpuPercent += extra.cpuPercent
+                if canonical.cwd == nil { canonical.cwd = extra.cwd }
+                if canonical.terminalApp == nil { canonical.terminalApp = extra.terminalApp }
+                if canonical.sessionIDHint == nil { canonical.sessionIDHint = extra.sessionIDHint }
+            }
+            result.append(canonical)
+        }
+
+        return result
+    }
+
+    /// Extracts an AgentSpace session ID hint from a file path or command line belonging
+    /// to an agent process or its child processes (e.g. Antigravity brain path or Claude JSONL path).
+    public static func extractSessionIDHint(fromPathOrArgs text: String, provider: AgentProvider) -> String? {
+        guard !text.isEmpty else { return nil }
+
+        switch provider {
+        case .antigravity:
+            let markers = [
+                "/.gemini/antigravity-cli/brain/",
+                "/.gemini/antigravity/brain/",
+                "/.gemini/antigravity-ide/brain/"
+            ]
+            for marker in markers {
+                if let range = text.range(of: marker) {
+                    let remainder = text[range.upperBound...]
+                    let convID = remainder.prefix(while: { ch in
+                        ch != "/" && ch != " " && ch != "\"" && ch != "'" && ch != "\n" && ch != "\t"
+                    })
+                    if convID.count >= 8 {
+                        return "agy-\(convID)"
+                    }
+                }
+            }
+            return nil
+
+        case .claude:
+            if let range = text.range(of: "/.claude/projects/") {
+                let remainder = text[range.upperBound...]
+                let pathToken = remainder.prefix(while: { ch in
+                    ch != " " && ch != "\"" && ch != "'" && ch != "\n" && ch != "\t"
+                })
+                let pathStr = String(pathToken)
+                if pathStr.hasSuffix(".jsonl"), !pathStr.contains("/subagents/") {
+                    let fileName = URL(fileURLWithPath: pathStr).deletingPathExtension().lastPathComponent
+                    if !fileName.isEmpty && !fileName.hasPrefix("agent-") {
+                        return "claude-\(fileName)"
+                    }
+                }
+            }
+            return nil
+
+        default:
+            return nil
         }
     }
 
+    private func resolveSessionIDHint(
+        pid: Int32,
+        provider: AgentProvider,
+        table: [Int32: RawProc],
+        childrenByPPID: [Int32: [Int32]]
+    ) -> String? {
+        if let proc = table[pid],
+           let direct = Self.extractSessionIDHint(fromPathOrArgs: proc.args, provider: provider) {
+            return direct
+        }
+
+        // Check descendant command lines (e.g. `agy` running a script in its own brain directory).
+        var queue = childrenByPPID[pid] ?? []
+        var visited: Set<Int32> = [pid]
+        var checked = 0
+        while !queue.isEmpty && checked < 48 {
+            let childPID = queue.removeFirst()
+            guard visited.insert(childPID).inserted else { continue }
+            checked += 1
+            if let child = table[childPID],
+               let hint = Self.extractSessionIDHint(fromPathOrArgs: child.args, provider: provider) {
+                return hint
+            }
+            if let grandChildren = childrenByPPID[childPID] {
+                queue.append(contentsOf: grandChildren)
+            }
+        }
+
+        // Check open vnode file descriptors via macOS libproc (zero subprocesses).
+        if let fdHint = resolveSessionIDHintFromOpenFiles(pid: pid, provider: provider) {
+            return fdHint
+        }
+
+        return nil
+    }
+
+    private func resolveSessionIDHintFromOpenFiles(pid: Int32, provider: AgentProvider) -> String? {
+        guard provider == .antigravity || provider == .claude else { return nil }
+        let bufferSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard bufferSize > 0 else { return nil }
+
+        let fdStride = MemoryLayout<proc_fdinfo>.stride
+        let count = Int(bufferSize) / fdStride
+        guard count > 0 else { return nil }
+
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: count)
+        let actualSize = fds.withUnsafeMutableBytes { rawBuf -> Int32 in
+            guard let base = rawBuf.baseAddress else { return 0 }
+            return proc_pidinfo(pid, PROC_PIDLISTFDS, 0, base, bufferSize)
+        }
+        guard actualSize > 0 else { return nil }
+
+        let actualCount = min(count, Int(actualSize) / fdStride)
+        let vnodeSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+
+        for i in 0..<actualCount {
+            let fd = fds[i]
+            guard fd.proc_fdtype == PROX_FDTYPE_VNODE else { continue }
+            var info = vnode_fdinfowithpath()
+            let res = proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, vnodeSize)
+            guard res == vnodeSize else { continue }
+            let path = withUnsafePointer(to: &info.pvip.vip_path) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { cstr in
+                    String(cString: cstr)
+                }
+            }
+            if let hint = Self.extractSessionIDHint(fromPathOrArgs: path, provider: provider) {
+                return hint
+            }
+        }
+        return nil
+    }
+
     private func classifyAgentProcess(comm: String, args: String) -> AgentProvider? {
-        if args.contains("agentspace") || args.contains("AgentSpace") || args.contains("agent-touchbar") || args.contains("AgentTouchBar") {
+        let bin = URL(fileURLWithPath: comm).lastPathComponent.lowercased()
+        if bin.contains("agentspace") || bin.contains("agent-touchbar") || bin.contains("agenttouchbar") {
             return nil
         }
 
-        let bin = URL(fileURLWithPath: comm).lastPathComponent.lowercased()
         let firstArgBin: String = {
-            let tokens = args.split(separator: " ")
-            guard let first = tokens.first else { return bin }
-            let firstName = URL(fileURLWithPath: String(first)).lastPathComponent.lowercased()
-            if (firstName == "node" || firstName.hasPrefix("python") || firstName == "env"), tokens.count >= 2 {
-                return URL(fileURLWithPath: String(tokens[1])).lastPathComponent.lowercased()
+            let tokens = args.split(separator: " ").map(String.init)
+            guard !tokens.isEmpty else { return bin }
+            var idx = 0
+            while idx < tokens.count {
+                let name = URL(fileURLWithPath: tokens[idx]).lastPathComponent.lowercased()
+                if name == "env" {
+                    idx += 1
+                    while idx < tokens.count && (tokens[idx].hasPrefix("-") || tokens[idx].contains("=")) {
+                        idx += 1
+                    }
+                    continue
+                }
+                if name == "node" || name.hasPrefix("python") || name == "bun" || name == "deno" {
+                    idx += 1
+                    while idx < tokens.count && tokens[idx].hasPrefix("-") {
+                        idx += 1
+                    }
+                    continue
+                }
+                return name
             }
-            return firstName
+            return bin
         }()
+
+        if firstArgBin.contains("agentspace") || firstArgBin.contains("agent-touchbar") || firstArgBin.contains("agenttouchbar") {
+            return nil
+        }
 
         for candidate in [bin, firstArgBin] {
             switch candidate {

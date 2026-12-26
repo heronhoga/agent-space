@@ -19,7 +19,7 @@ public final class TranscriptParsers: @unchecked Sendable {
         ISO8601DateFormatter()
     }()
     private static let rootCacheLock = NSLock()
-    private static var projectRootCache: [String: String] = [:]
+    private static var projectRootCache: [String: (path: String, hasMarker: Bool)] = [:]
 
     private static func parseISO8601(_ string: String) -> Date? {
         formatterLock.lock()
@@ -178,8 +178,15 @@ public final class TranscriptParsers: @unchecked Sendable {
         var startedAt: Date = modificationDate
         var primaryPrompt: String = ""
         var modelName: String?
-        var inferredWorkspace: String?
         var events: [AgentActivityEvent] = []
+
+        struct WorkspaceVote {
+            var score: Int
+            var hasMarker: Bool
+            var lastOrder: Int
+        }
+        var workspaceVotes: [String: WorkspaceVote] = [:]
+        var voteOrder = 0
 
         struct PlannerSnapshot {
             var stepIndex: Int
@@ -235,8 +242,20 @@ public final class TranscriptParsers: @unchecked Sendable {
                     for call in rawCalls {
                         let name = (call["name"] as? String) ?? "tool"
                         let args = call["args"] as? [String: Any]
-                        if inferredWorkspace == nil, let ws = extractWorkspace(fromTool: name, args: args) {
-                            inferredWorkspace = ws
+                        if let candidate = extractWorkspaceCandidate(fromTool: name, args: args) {
+                            voteOrder += 1
+                            if var existing = workspaceVotes[candidate.path] {
+                                existing.score += candidate.weight
+                                existing.hasMarker = existing.hasMarker || candidate.hasMarker
+                                existing.lastOrder = voteOrder
+                                workspaceVotes[candidate.path] = existing
+                            } else {
+                                workspaceVotes[candidate.path] = WorkspaceVote(
+                                    score: candidate.weight,
+                                    hasMarker: candidate.hasMarker,
+                                    lastOrder: voteOrder
+                                )
+                            }
                         }
                         let summary = extractAntigravityToolSummary(name: name, args: args)
                         parsedTools.append((name, summary))
@@ -334,6 +353,33 @@ public final class TranscriptParsers: @unchecked Sendable {
             currentStep = err
         }
 
+        let inferredWorkspace: String? = {
+            guard !workspaceVotes.isEmpty else { return nil }
+            // Prefer project roots over markerless parent container directories (e.g. ~/Documents/projects
+            // when tool calls also operate inside ~/Documents/projects/my-app).
+            let ranked = workspaceVotes.sorted { lhs, rhs in
+                let lhsIsParentContainer = !lhs.value.hasMarker && workspaceVotes.contains { otherKey, otherVote in
+                    otherVote.hasMarker && otherKey != lhs.key && otherKey.hasPrefix(lhs.key + "/")
+                }
+                let rhsIsParentContainer = !rhs.value.hasMarker && workspaceVotes.contains { otherKey, otherVote in
+                    otherVote.hasMarker && otherKey != rhs.key && otherKey.hasPrefix(rhs.key + "/")
+                }
+                if lhsIsParentContainer != rhsIsParentContainer {
+                    return !lhsIsParentContainer
+                }
+                let lhsTotal = lhs.value.score + (lhs.value.hasMarker ? 3 : 0)
+                let rhsTotal = rhs.value.score + (rhs.value.hasMarker ? 3 : 0)
+                if lhsTotal != rhsTotal {
+                    return lhsTotal > rhsTotal
+                }
+                if lhs.value.hasMarker != rhs.value.hasMarker {
+                    return lhs.value.hasMarker
+                }
+                return lhs.value.lastOrder > rhs.value.lastOrder
+            }
+            return ranked.first?.key
+        }()
+
         let title = HookPayloadParser.workspaceTitle(
             from: inferredWorkspace,
             fallback: "agy-\(conversationID.prefix(6))"
@@ -373,6 +419,10 @@ public final class TranscriptParsers: @unchecked Sendable {
             options: [.skipsHiddenFiles]
         ) {
             for case let fileURL as URL in enumerator where fileURL.pathExtension == "jsonl" {
+                // Skip Claude Code subagent sidechain transcripts so 1 terminal isn't reported twice.
+                if fileURL.pathComponents.contains("subagents") || fileURL.lastPathComponent.hasPrefix("agent-") {
+                    continue
+                }
                 if let vals = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]),
                    vals.isRegularFile == true,
                    let mtime = vals.contentModificationDate,
@@ -420,11 +470,21 @@ public final class TranscriptParsers: @unchecked Sendable {
         var pendingToolSummary: String?
         var lastAssistantText: String?
         var sawFirstTimestamp = false
+        var sawNonSidechainRecord = false
+        var sawSidechainRecord = false
 
         for line in lines {
             guard let data = line.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 continue
+            }
+
+            if let sidechain = obj["isSidechain"] as? Bool {
+                if sidechain {
+                    sawSidechainRecord = true
+                } else {
+                    sawNonSidechainRecord = true
+                }
             }
 
             if let sid = (obj["sessionId"] as? String) ?? (obj["session_id"] as? String), !sid.isEmpty {
@@ -498,6 +558,10 @@ public final class TranscriptParsers: @unchecked Sendable {
             }
         }
 
+        if sawSidechainRecord && !sawNonSidechainRecord {
+            return nil
+        }
+
         if taskPrompt.isEmpty {
             taskPrompt = "Claude Code session"
         }
@@ -563,6 +627,10 @@ public final class TranscriptParsers: @unchecked Sendable {
             options: [.skipsHiddenFiles]
         ) {
             for case let fileURL as URL in enumerator where fileURL.pathExtension == "jsonl" {
+                // Skip Claude Code subagent sidechain transcripts so 1 terminal isn't reported twice.
+                if fileURL.pathComponents.contains("subagents") || fileURL.lastPathComponent.hasPrefix("agent-") {
+                    continue
+                }
                 if let vals = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]),
                    vals.isRegularFile == true,
                    let mtime = vals.contentModificationDate,
@@ -747,20 +815,46 @@ public final class TranscriptParsers: @unchecked Sendable {
         return HookPayloadParser.summarizeTool(name: name, args: args)
     }
 
-    private static func extractWorkspace(fromTool name: String, args: [String: Any]?) -> String? {
+    private static func extractWorkspaceCandidate(
+        fromTool name: String,
+        args: [String: Any]?
+    ) -> (path: String, weight: Int, hasMarker: Bool)? {
         guard let args = args else { return nil }
-        if let rawPath = args["Path"] as? String {
-            let path = HookPayloadParser.unquoteJSONValue(rawPath)
-            if isUserWorkspacePath(path) {
-                return projectRoot(forFilePath: path)
+        let lowerTool = name.lowercased()
+        let isMutatingTool = lowerTool == "write_file"
+            || lowerTool == "edit_file"
+            || lowerTool == "replace_file_content"
+            || lowerTool == "multi_replace_file_content"
+            || lowerTool == "write_to_file"
+            || lowerTool == "delete_file"
+        let baseWeight = isMutatingTool ? 4 : 1
+
+        if let rawCwd = (args["Cwd"] as? String) ?? (args["cwd"] as? String) {
+            let cwdPath = HookPayloadParser.unquoteJSONValue(rawCwd)
+            if isUserWorkspacePath(cwdPath) {
+                let info = projectRootInfo(forFilePath: cwdPath)
+                return (info.path, 5, info.hasMarker)
             }
         }
-        if let rawCmd = args["CommandLine"] as? String {
+
+        let pathKeys = ["Path", "path", "file_path", "TargetFile", "DirectoryPath", "SearchPath", "AbsolutePath"]
+        for key in pathKeys {
+            if let rawPath = args[key] as? String {
+                let path = HookPayloadParser.unquoteJSONValue(rawPath)
+                if isUserWorkspacePath(path) {
+                    let info = projectRootInfo(forFilePath: path)
+                    return (info.path, baseWeight, info.hasMarker)
+                }
+            }
+        }
+
+        if let rawCmd = (args["CommandLine"] as? String) ?? (args["command"] as? String) {
             let cmd = HookPayloadParser.unquoteJSONValue(rawCmd)
-            for token in cmd.split(whereSeparator: { $0 == " " || $0 == "\"" || $0 == "'" }) {
+            for token in cmd.split(whereSeparator: { $0 == " " || $0 == "\"" || $0 == "'" || $0 == ";" || $0 == "&" || $0 == "|" }) {
                 let s = String(token)
                 if s.hasPrefix("/Users/") && isUserWorkspacePath(s) {
-                    return projectRoot(forFilePath: s)
+                    let info = projectRootInfo(forFilePath: s)
+                    return (info.path, 1, info.hasMarker)
                 }
             }
         }
@@ -776,7 +870,7 @@ public final class TranscriptParsers: @unchecked Sendable {
         return true
     }
 
-    private static func projectRoot(forFilePath path: String) -> String {
+    private static func projectRootInfo(forFilePath path: String) -> (path: String, hasMarker: Bool) {
         rootCacheLock.lock()
         if let cached = projectRootCache[path] {
             rootCacheLock.unlock()
@@ -786,41 +880,51 @@ public final class TranscriptParsers: @unchecked Sendable {
 
         var isDir: ObjCBool = false
         let exists = FileManager.default.fileExists(atPath: path, isDirectory: &isDir)
-        var url = URL(fileURLWithPath: path)
+        let originalURL = URL(fileURLWithPath: path)
+        let originalFilename = originalURL.lastPathComponent
+        var url = originalURL
         if exists && !isDir.boolValue {
             url = url.deletingLastPathComponent()
         } else if !exists && !url.pathExtension.isEmpty {
             url = url.deletingLastPathComponent()
         }
 
-        // Walk up to find a .git or Package.swift / package.json root when present.
+        // Walk up to find a .git or project manifest root when present.
         var cursor = url
-        var resolved = url.path
-        for _ in 0..<5 {
-            let markers = [".git", "Package.swift", "package.json", "Cargo.toml", "pyproject.toml", "go.mod"]
-            var found = false
-            for marker in markers {
-                if FileManager.default.fileExists(atPath: cursor.appendingPathComponent(marker).path) {
-                    resolved = cursor.path
-                    found = true
+        var resolved = url.standardizedFileURL.path
+        let markers = [
+            ".git", "Package.swift", "package.json", "Cargo.toml",
+            "pyproject.toml", "go.mod", "Makefile", "Dockerfile",
+            "docker-compose.yml", "docker-compose.yaml", "compose.yml",
+            "pom.xml", "build.gradle", "build.gradle.kts", "Gemfile", "mix.exs"
+        ]
+        var foundMarker = markers.contains(originalFilename)
+        if !foundMarker {
+            for _ in 0..<5 {
+                for marker in markers {
+                    if FileManager.default.fileExists(atPath: cursor.appendingPathComponent(marker).path) {
+                        resolved = cursor.standardizedFileURL.path
+                        foundMarker = true
+                        break
+                    }
+                }
+                if foundMarker { break }
+                let parent = cursor.deletingLastPathComponent()
+                if parent.path == cursor.path || parent.path == "/Users" || parent.path == "/" {
                     break
                 }
+                cursor = parent
             }
-            if found { break }
-            let parent = cursor.deletingLastPathComponent()
-            if parent.path == cursor.path || parent.path == "/Users" || parent.path == "/" {
-                break
-            }
-            cursor = parent
         }
 
+        let result = (path: resolved, hasMarker: foundMarker)
         rootCacheLock.lock()
         if projectRootCache.count > 256 {
             projectRootCache.removeAll(keepingCapacity: true)
         }
-        projectRootCache[path] = resolved
+        projectRootCache[path] = result
         rootCacheLock.unlock()
-        return resolved
+        return result
     }
 
     private static func readHeadAndTailLines(url: URL, headBytes: Int, tailBytes: Int) throws -> [String] {
