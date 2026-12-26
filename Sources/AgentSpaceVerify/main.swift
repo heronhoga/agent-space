@@ -155,7 +155,30 @@ func runCoreChecks(tempDir: URL) throws {
         "Extracts JetBrains WebStorm app name"
     )
 
-    print("[PASS] Core parsers (Antigravity, Claude Code, OpenAI Codex), GitBranchResolver, and EventStore verified")
+    // Verify AppVersion resolution from fallback and from an enclosing .app Info.plist (including via symlink).
+    try check(AppVersion.defaultShortVersion == "1.0.0", "Default version starts at 1.0.0")
+    try check(AppVersion.current.shortDisplay == "v\(AppVersion.defaultShortVersion)", "AppVersion shortDisplay formats as vX.Y.Z")
+    let fakeBundle = tempDir.appendingPathComponent("TestApp.app", isDirectory: true)
+    let fakeContents = fakeBundle.appendingPathComponent("Contents", isDirectory: true)
+    let fakeMacOS = fakeContents.appendingPathComponent("MacOS", isDirectory: true)
+    try FileManager.default.createDirectory(at: fakeMacOS, withIntermediateDirectories: true)
+    let fakeExec = fakeMacOS.appendingPathComponent("agentspace", isDirectory: false)
+    try Data("#!/bin/sh\n".utf8).write(to: fakeExec)
+    let fakePlist: [String: Any] = [
+        "CFBundleShortVersionString": "2.3.4",
+        "CFBundleVersion": "42"
+    ]
+    let fakePlistData = try PropertyListSerialization.data(fromPropertyList: fakePlist, format: .xml, options: 0)
+    try fakePlistData.write(to: fakeContents.appendingPathComponent("Info.plist"))
+    let symlinkExec = tempDir.appendingPathComponent("agentspace-link")
+    try FileManager.default.createSymbolicLink(at: symlinkExec, withDestinationURL: fakeExec)
+    let resolvedFromSymlink = AppVersion.resolve(bundle: Bundle(path: tempDir.path) ?? .main, executablePath: symlinkExec.path)
+    try check(
+        resolvedFromSymlink.shortVersion == "2.3.4" && resolvedFromSymlink.buildNumber == "42",
+        "AppVersion resolves enclosing Info.plist through CLI symlink (\(resolvedFromSymlink.fullDisplay))"
+    )
+
+    print("[PASS] Core parsers (Antigravity, Claude Code, OpenAI Codex), GitBranchResolver, AppVersion, and EventStore verified")
 }
 
 @MainActor
@@ -433,6 +456,24 @@ func runInteractiveUIClickThrough(tempDir: URL) throws {
     appStore.toggleLaunchAtLogin()
     try check(!appStore.isLaunchAtLoginEnabled && !loginManager.isEnabled, "Disabling Launch at Login removes LaunchAgent plist")
     print("[PASS] Launch at Login menu toggle and LaunchAgent plist verified")
+
+    // 14. Exercise MenuBarController About AgentSpace (vX.Y.Z) item.
+    let menuBar = MenuBarController()
+    var aboutTriggered = false
+    menuBar.onAbout = { aboutTriggered = true }
+    menuBar.update(sessions: [], isOverlayPinned: true, isLaunchAtLoginEnabled: false)
+    // Verify MenuBarController exposes an About item containing the current version string.
+    let mirror = Mirror(reflecting: menuBar)
+    if let statusMenu = mirror.children.first(where: { $0.label == "menu" })?.value as? NSMenu {
+        let aboutItem = statusMenu.items.first { $0.title.contains("About AgentSpace") }
+        try check(aboutItem != nil, "Menu bar contains About AgentSpace item")
+        try check(aboutItem?.title.contains(AppVersion.current.shortDisplay) == true, "Menu bar About item shows version \(AppVersion.current.shortDisplay)")
+        if let item = aboutItem, let action = item.action, let target = item.target {
+            _ = target.perform(action, with: item)
+        }
+        try check(aboutTriggered, "Clicking Menu Bar About AgentSpace item invokes onAbout")
+    }
+    print("[PASS] Menu Bar About AgentSpace (\(AppVersion.current.shortDisplay)) item verified")
 }
 
 if CommandLine.arguments.count >= 3 && CommandLine.arguments[1] == "--snapshot" {

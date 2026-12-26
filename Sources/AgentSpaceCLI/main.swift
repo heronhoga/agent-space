@@ -28,6 +28,9 @@ enum CLI {
             return runModifyHooks(args: rest, install: true)
         case "uninstall-hooks":
             return runModifyHooks(args: rest, install: false)
+        case "version", "-v", "--version":
+            print(AppVersion.current.cliDisplay)
+            return 0
         case "-h", "--help", "help":
             printUsage()
             return 0
@@ -291,6 +294,9 @@ enum CLI {
           install-hooks <claude|antigravity|codex|all>
           uninstall-hooks <claude|antigravity|codex|all>
               Install or remove observational lifecycle hooks (creates .bak backup first).
+
+          version, --version, -v
+              Print the installed AgentSpace CLI version and build number.
         """
         print(text)
     }

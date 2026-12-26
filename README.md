@@ -11,12 +11,30 @@ Native macOS Touch Bar and split-inspector app that pins running coding agents (
   1. Uses macOS `FSEvents` to react immediately when local transcripts (`~/.gemini/antigravity*/brain/*/`, `~/.claude/projects/`, `~/.codex/sessions/`) or hook files (`~/.agentspace/sessions/`) change, with a gentle low-frequency fallback reconcile (15s active / 30s idle) for standalone CLI processes.
   2. Includes optional one-click observational lifecycle hooks (`Hooks` button in the toolbar) and a bundled `agentspace` CLI for sub-second updates from any tool or custom script.
 
+## Versioning
+
+The canonical release version lives in `VERSION` (starting at `1.0.0`). Both the `.app` bundle (`Info.plist`), the macOS window/menu bar/About panel, the companion `agentspace` CLI, and versioned `.dmg` builds read from it automatically:
+
+```bash
+# Show current version and build number
+./scripts/version.sh current
+./scripts/version.sh build-number
+
+# Bump semantic version (updates VERSION and fallback constant)
+./scripts/version.sh bump patch   # 1.0.0 -> 1.0.1
+./scripts/version.sh bump minor   # 1.0.1 -> 1.1.0
+./scripts/version.sh bump major   # 1.1.0 -> 2.0.0
+
+# Or set an explicit version
+./scripts/version.sh set 1.2.0
+```
+
 ## Build and Install
 
 ### Option 1: Install script
 
 ```bash
-chmod +x scripts/build-app.sh scripts/install.sh scripts/build-dmg.sh
+chmod +x scripts/version.sh scripts/build-app.sh scripts/install.sh scripts/build-dmg.sh
 ./scripts/build-app.sh release
 ./scripts/install.sh --open
 ```
@@ -25,7 +43,7 @@ chmod +x scripts/build-app.sh scripts/install.sh scripts/build-dmg.sh
 
 ```bash
 ./scripts/build-dmg.sh release
-open dist/AgentSpace.dmg
+open dist/AgentSpace.dmg   # symlink to dist/AgentSpace-<version>.dmg
 ```
 
 Drag `AgentSpace.app` into the `Applications` alias inside the mounted disk image.
@@ -38,20 +56,23 @@ open -a /Applications/AgentSpace.app --args --background
 
 ## Companion CLI Usage
 
-The companion binary is built at `dist/AgentSpace.app/Contents/MacOS/agentspace` (and symlinked into `~/.local/bin/agentspace` by `install.sh`):
+The companion binary is built at `dist/AgentSpace.app/Contents/MacOS/agentspace-cli` (and symlinked into `~/.local/bin/agentspace` by `install.sh`):
 
 ```bash
+# Print CLI and bundle version
+./dist/AgentSpace.app/Contents/MacOS/agentspace-cli --version
+
 # List detected local agents
-./dist/AgentSpace.app/Contents/MacOS/agentspace list
+./dist/AgentSpace.app/Contents/MacOS/agentspace-cli list
 
 # Preview all three Touch Bar states ([SIMULATED] Needs Input, In Progress, Complete)
-./dist/AgentSpace.app/Contents/MacOS/agentspace simulate
+./dist/AgentSpace.app/Contents/MacOS/agentspace-cli simulate
 
 # Clear simulated sessions
-./dist/AgentSpace.app/Contents/MacOS/agentspace clear --simulated
+./dist/AgentSpace.app/Contents/MacOS/agentspace-cli clear --simulated
 
 # Push status from any custom OpenAI, Anthropic, or local script
-./dist/AgentSpace.app/Contents/MacOS/agentspace report \
+./dist/AgentSpace.app/Contents/MacOS/agentspace-cli report \
   --id my-agent \
   --provider openai \
   --name "etl-worker" \

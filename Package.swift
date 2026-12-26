@@ -10,7 +10,7 @@ let package = Package(
         .library(name: "AgentCore", targets: ["AgentCore"]),
         .library(name: "AgentSpaceUI", targets: ["AgentSpaceUI"]),
         .executable(name: "AgentSpace", targets: ["AgentSpace"]),
-        .executable(name: "agentspace", targets: ["AgentSpaceCLI"]),
+        .executable(name: "agentspace-cli", targets: ["AgentSpaceCLI"]),
         .executable(name: "agentspace-verify", targets: ["AgentSpaceVerify"])
     ],
     targets: [

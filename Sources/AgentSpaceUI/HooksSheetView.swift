@@ -38,6 +38,9 @@ public struct HooksSheetView: View {
                     .foregroundColor(palette.textMuted)
                     .textSelection(.enabled)
                 Spacer()
+                Text(AppVersion.current.shortDisplay)
+                    .font(.system(size: 11 * scale, design: .monospaced))
+                    .foregroundColor(palette.textMuted)
             }
             .padding(.top, 2)
         }

@@ -38,6 +38,7 @@ public final class HookInstaller: @unchecked Sendable {
     public let cliBinaryPath: String
 
     private static let markerToken = "agentspace hook"
+    private static let cliMarkerToken = "agentspace-cli hook"
     private static let legacyMarkerToken = "agent-touchbar hook"
 
     public init(
@@ -50,7 +51,7 @@ public final class HookInstaller: @unchecked Sendable {
 
     public static func resolveDefaultCLIBinaryPath(homeDirectory: URL) -> String {
         if let bundleExec = Bundle.main.executableURL {
-            let sibling = bundleExec.deletingLastPathComponent().appendingPathComponent("agentspace")
+            let sibling = bundleExec.deletingLastPathComponent().appendingPathComponent("agentspace-cli")
             if FileManager.default.isExecutableFile(atPath: sibling.path) {
                 return sibling.path
             }
@@ -81,6 +82,7 @@ public final class HookInstaller: @unchecked Sendable {
             let rawText = String(decoding: data, as: UTF8.self)
             _ = try JSONSerialization.jsonObject(with: data)
             let installed = rawText.contains(Self.markerToken)
+                || rawText.contains(Self.cliMarkerToken)
                 || rawText.contains("\"agentspace\"")
                 || rawText.contains(Self.legacyMarkerToken)
                 || rawText.contains("\"agent-touchbar\"")
@@ -197,7 +199,9 @@ public final class HookInstaller: @unchecked Sendable {
         guard let inner = group["hooks"] as? [[String: Any]] else { return false }
         return inner.contains { item in
             guard let cmd = item["command"] as? String else { return false }
-            return cmd.contains(Self.markerToken) || cmd.contains(Self.legacyMarkerToken)
+            return cmd.contains(Self.markerToken)
+                || cmd.contains(Self.cliMarkerToken)
+                || cmd.contains(Self.legacyMarkerToken)
         }
     }
 

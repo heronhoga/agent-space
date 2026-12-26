@@ -156,6 +156,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             self?.store.refreshNow(userInitiated: true)
         }
 
+        menuBar.onAbout = { [weak self] in
+            self?.showAboutPanel()
+        }
+
         menuBar.onQuit = {
             NSApp.terminate(nil)
         }
@@ -190,6 +194,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             defer: false
         )
         win.title = "AgentSpace"
+        win.subtitle = AppVersion.current.shortDisplay
         win.contentViewController = hosting
         win.touchBarSource = touchBarController
         win.store = store
@@ -233,7 +238,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About AgentSpace", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        let aboutItem = NSMenuItem(title: "About AgentSpace", action: #selector(showAboutPanelFromMenu), keyEquivalent: "")
+        aboutItem.target = self
+        appMenu.addItem(aboutItem)
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Configure Lifecycle Hooks...", action: #selector(openHooksFromMenu), keyEquivalent: ",")
         let loginMenuItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLoginFromMenu), keyEquivalent: "")
@@ -276,6 +283,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         viewMenuItem.submenu = viewMenu
 
         NSApp.mainMenu = mainMenu
+    }
+
+    public func showAboutPanel() {
+        let version = AppVersion.current
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(options: [
+            .applicationName: "AgentSpace",
+            .applicationVersion: version.shortVersion,
+            .version: version.buildNumber
+        ])
+    }
+
+    @objc private func showAboutPanelFromMenu() {
+        showAboutPanel()
     }
 
     @objc private func showInspectorFromMenu() {

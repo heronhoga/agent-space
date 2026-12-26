@@ -252,6 +252,11 @@ public struct InspectorWindowView: View {
                 }
                 .buttonStyle(InspectorButtonStyle(palette: palette, kind: .secondary, scale: scale))
             }
+
+            Text("AgentSpace \(AppVersion.current.shortDisplay)")
+                .font(.system(size: 11 * scale, design: .monospaced))
+                .foregroundColor(palette.textMuted)
+                .padding(.top, 4)
         }
         .padding(28)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -354,32 +359,44 @@ public struct InspectorWindowView: View {
                 .fill(palette.dividerSubtle)
                 .frame(height: 1)
 
-            HStack(spacing: 6) {
-                Button("Clear Done") {
-                    store.clearCompleted()
-                }
-                .buttonStyle(InspectorButtonStyle(
-                    palette: palette,
-                    kind: .quiet,
-                    scale: scale * 0.95,
-                    isEnabled: store.hasCompletedSessions
-                ))
-                .disabled(!store.hasCompletedSessions)
-
-                Spacer()
-
-                if store.hasSimulatedSessions {
-                    Button("Clear Demo") {
-                        store.clearSimulatedSessions()
+            VStack(spacing: 4) {
+                HStack(spacing: 6) {
+                    Button("Clear Done") {
+                        store.clearCompleted()
                     }
-                    .buttonStyle(InspectorButtonStyle(palette: palette, kind: .quiet, scale: scale * 0.95))
-                } else {
-                    Button("Demo") {
-                        store.loadSimulatedSessions()
+                    .buttonStyle(InspectorButtonStyle(
+                        palette: palette,
+                        kind: .quiet,
+                        scale: scale * 0.95,
+                        isEnabled: store.hasCompletedSessions
+                    ))
+                    .disabled(!store.hasCompletedSessions)
+
+                    Spacer()
+
+                    if store.hasSimulatedSessions {
+                        Button("Clear Demo") {
+                            store.clearSimulatedSessions()
+                        }
+                        .buttonStyle(InspectorButtonStyle(palette: palette, kind: .quiet, scale: scale * 0.95))
+                    } else {
+                        Button("Demo") {
+                            store.loadSimulatedSessions()
+                        }
+                        .buttonStyle(InspectorButtonStyle(palette: palette, kind: .quiet, scale: scale * 0.95))
+                        .accessibilityLabel("Load simulated demo sessions")
                     }
-                    .buttonStyle(InspectorButtonStyle(palette: palette, kind: .quiet, scale: scale * 0.95))
-                    .accessibilityLabel("Load simulated demo sessions")
                 }
+
+                HStack {
+                    Text("AgentSpace \(AppVersion.current.shortDisplay)")
+                        .font(.system(size: 10.5 * scale, design: .monospaced))
+                        .foregroundColor(palette.textMuted)
+                        .accessibilityLabel("AgentSpace version \(AppVersion.current.shortVersion)")
+                    Spacer()
+                }
+                .padding(.horizontal, 10 * min(scale * 0.95, 1.3))
+                .padding(.bottom, 2)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)

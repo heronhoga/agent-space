@@ -12,6 +12,7 @@ public final class MenuBarController: NSObject {
     public var onToggleTouchBarOverlay: (() -> Void)?
     public var onToggleLaunchAtLogin: (() -> Void)?
     public var onRefresh: (() -> Void)?
+    public var onAbout: (() -> Void)?
     public var onQuit: (() -> Void)?
 
     private var sessions: [AgentSession] = []
@@ -101,6 +102,14 @@ public final class MenuBarController: NSObject {
 
         menu.addItem(.separator())
 
+        let aboutItem = NSMenuItem(
+            title: "About AgentSpace (\(AppVersion.current.shortDisplay))",
+            action: #selector(handleAbout),
+            keyEquivalent: ""
+        )
+        aboutItem.target = self
+        menu.addItem(aboutItem)
+
         let quitItem = NSMenuItem(title: "Quit", action: #selector(handleQuit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
@@ -125,6 +134,10 @@ public final class MenuBarController: NSObject {
     @objc private func handleSelectSession(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
         onSelectSession?(id)
+    }
+
+    @objc private func handleAbout() {
+        onAbout?()
     }
 
     @objc private func handleQuit() {
