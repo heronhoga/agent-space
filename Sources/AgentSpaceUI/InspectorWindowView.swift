@@ -482,10 +482,11 @@ public struct InspectorWindowView: View {
             }
 
             HStack(spacing: 8) {
-                Button(session.terminalApp.map { "Go to \($0)" } ?? "Go to Terminal") {
+                Button("Go to Terminal") {
                     store.goToTerminal(for: session)
                 }
                 .buttonStyle(InspectorButtonStyle(palette: palette, kind: .primary, scale: scale))
+                .help(session.terminalApp.map { "Focus \($0)" } ?? "Focus terminal window")
 
                 if session.workspacePath != nil {
                     Button("Open Folder") {
