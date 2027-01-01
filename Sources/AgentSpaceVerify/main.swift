@@ -156,7 +156,7 @@ func runCoreChecks(tempDir: URL) throws {
     )
 
     // Verify AppVersion resolution from fallback and from an enclosing .app Info.plist (including via symlink).
-    try check(AppVersion.defaultShortVersion == "1.0.1", "Default version is 1.0.1")
+    try check(AppVersion.defaultShortVersion == "1.1.0", "Default version is 1.1.0")
     try check(AppVersion.current.shortDisplay == "v\(AppVersion.defaultShortVersion)", "AppVersion shortDisplay formats as vX.Y.Z")
     let fakeBundle = tempDir.appendingPathComponent("TestApp.app", isDirectory: true)
     let fakeContents = fakeBundle.appendingPathComponent("Contents", isDirectory: true)
@@ -421,6 +421,46 @@ func runCoreChecks(tempDir: URL) throws {
         runningNow.first?.id == "agy-33333333-aaaa-bbbb-cccc-000000000003" && runningNow.first?.pid == 41001,
         "Live PID binds to newest active turn rather than resurrecting old completed turn (got \(runningNow.first?.id ?? "nil"))"
     )
+
+    // Two sessions in one project: distinct #1/#2 labels, 1-to-1 PID binding, independent statuses.
+    let twinHome = tempDir.appendingPathComponent("twin-home", isDirectory: true)
+    let twinStore = AgentEventStore(baseDirectory: twinHome.appendingPathComponent(".agentspace", isDirectory: true))
+    let twinNow = Date()
+    for (n, status) in [("a", AgentRunStatus.completed), ("b", AgentRunStatus.inProgress)] {
+        try twinStore.saveSession(AgentSession(
+            id: "claude-twin-\(n)", provider: .claude, title: "twin-proj", status: status,
+            statusReason: "x", taskPrompt: "task \(n)", workspacePath: currentRepoRoot,
+            source: .hook, startedAt: twinNow.addingTimeInterval(n == "a" ? -60 : -30), updatedAt: twinNow
+        ))
+    }
+    let twinProcs = [
+        LiveAgentProcess(pid: 7001, ppid: 1, tty: "ttys001", stateFlags: "S+", cpuPercent: 0.1, provider: .claude, commandLine: "claude", cwd: currentRepoRoot, terminalApp: "Terminal"),
+        LiveAgentProcess(pid: 7002, ppid: 1, tty: "ttys002", stateFlags: "S+", cpuPercent: 5.0, provider: .claude, commandLine: "claude", cwd: currentRepoRoot, terminalApp: "Terminal")
+    ]
+    let twinSnap = AgentCoordinator(
+        eventStore: twinStore,
+        transcriptParsers: TranscriptParsers(homeDirectory: twinHome),
+        processProvider: { twinProcs }
+    ).discoverNow(includeProcessScan: true)
+    let twins = twinSnap.sessions.filter { $0.provider == .claude }
+    try check(twins.count == 2, "Two sessions in one project stay as 2 sessions (got \(twins.count))")
+    try check(Set(twins.compactMap { $0.sessionIndexInProject }) == [1, 2], "Same-project sessions get #1/#2 labels")
+    try check(twins.first(where: { $0.id == "claude-twin-a" })?.status == .completed, "Completed sibling is not resurrected by CPU")
+    try check(twins.first(where: { $0.id == "claude-twin-b" })?.status == .inProgress, "Active sibling stays in progress")
+    try check(Set(twins.compactMap { $0.pid }).count == 2, "Each sibling binds a distinct PID")
+
+    // Claude transcript: interrupted turn is completed, parallel tool calls resolve independently.
+    let intURL = tempDir.appendingPathComponent("claude-int.jsonl")
+    try [
+        #"{"type":"user","sessionId":"i1","cwd":"/Users/hoga/x","timestamp":"2026-12-25T13:00:00Z","message":{"role":"user","content":"do it please"}}"#,
+        #"{"type":"assistant","sessionId":"i1","timestamp":"2026-12-25T13:00:02Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep 99"}},{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"ls"}}]}}"#,
+        #"{"type":"user","sessionId":"i1","timestamp":"2026-12-25T13:00:05Z","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}"#
+    ].joined(separator: "\n").write(to: intURL, atomically: true, encoding: .utf8)
+    let intParsed = try TranscriptParsers.parseClaudeTranscript(url: intURL, modificationDate: Date())
+    try check(intParsed?.status == .completed, "Claude interrupted turn maps to completed immediately (got \(String(describing: intParsed?.status)))")
+
+    try check(TerminalFocuser.textMatchesTTY("zsh (/dev/ttys003)", tty: "ttys003"), "TTY matches inside title")
+    try check(!TerminalFocuser.textMatchesTTY("zsh ttys0031", tty: "ttys003"), "TTY match is boundary-safe")
 
     // Verify TerminalFocuser workspace-window matching for multi-window Zed / IDEs.
     try check(
@@ -740,6 +780,25 @@ func runInteractiveUIClickThrough(tempDir: URL) throws {
         try check(aboutTriggered, "Clicking Menu Bar About AgentSpace item invokes onAbout")
     }
     print("[PASS] Menu Bar About AgentSpace (\(AppVersion.current.shortDisplay)) item verified")
+
+    // 15. Verify tapping a Touch Bar chip on AppDelegate jumps directly to terminal without opening GUI window.
+    let delegateStore = AppStore(coordinator: coordinator, hookInstaller: installer, launchAtLogin: loginManager)
+    delegateStore.loadSimulatedSessions()
+    let touchBarFocusDeadline = Date().addingTimeInterval(3.0)
+    while delegateStore.sessions.isEmpty && Date() < touchBarFocusDeadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+    }
+    try check(!delegateStore.sessions.isEmpty, "Delegate store loaded sessions for Touch Bar focus check")
+    let targetSession = delegateStore.sessions[0]
+    let testDelegate = AppDelegate(store: delegateStore)
+    var focusedSessionID: String?
+    testDelegate.terminalFocusAction = { session in
+        focusedSessionID = session.id
+    }
+    testDelegate.focusTerminalFromTouchBar(sessionID: targetSession.id)
+    try check(focusedSessionID == targetSession.id, "Touch Bar chip tap directly invoked terminal focus for \(targetSession.id)")
+    try check(testDelegate.window == nil || testDelegate.window?.isVisible == false, "Touch Bar chip tap did NOT open or show the AgentSpace GUI window")
+    print("[PASS] Touch Bar click directly focuses terminal source without opening GUI window")
 }
 
 if CommandLine.arguments.count >= 3 && CommandLine.arguments[1] == "--snapshot" {

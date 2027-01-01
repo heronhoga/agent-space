@@ -44,11 +44,11 @@ public final class TranscriptParsers: @unchecked Sendable {
             return nil
         }
         // Completed/error sessions never change state while file mtime & size are unchanged.
-        // Active sessions can re-evaluate age thresholds every 10 seconds even if unmodified.
+        // Active sessions re-evaluate age thresholds every 2 seconds even if unmodified.
         if entry.session.status == .completed || entry.session.status == .error {
             return entry.session
         }
-        if Date().timeIntervalSince(entry.cachedAt) < 10.0 {
+        if Date().timeIntervalSince(entry.cachedAt) < 2.0 {
             return entry.session
         }
         return nil
@@ -299,8 +299,15 @@ public final class TranscriptParsers: @unchecked Sendable {
         var runStatus: AgentRunStatus = .completed
         var statusReason = "Turn completed"
         var currentStep: String?
+        let upperLastStatus = lastStepStatus.uppercased()
+        let wasCancelled = upperLastStatus == "CANCELED" || upperLastStatus == "CANCELLED" || upperLastStatus == "INTERRUPTED"
 
-        if let planner = lastPlanner {
+        if wasCancelled {
+            runStatus = .completed
+            statusReason = "Turn cancelled"
+            currentStep = lastPlanner?.toolCalls.last?.summary
+                ?? lastPlanner?.content.map { HookPayloadParser.singleLinePreview($0) }
+        } else if let planner = lastPlanner {
             let totalTools = planner.toolCalls.count
             if totalTools > 0 && genericCountAfterPlanner < totalTools {
                 if planner.hasAskQuestion {
@@ -465,10 +472,9 @@ public final class TranscriptParsers: @unchecked Sendable {
         var taskPrompt = ""
         var events: [AgentActivityEvent] = []
 
-        var pendingToolID: String?
-        var pendingToolName: String?
-        var pendingToolSummary: String?
+        var pendingTools: [(id: String, name: String, summary: String)] = []
         var lastAssistantText: String?
+        var lastRecordKind = ""
         var sawFirstTimestamp = false
         var sawNonSidechainRecord = false
         var sawSidechainRecord = false
@@ -504,30 +510,55 @@ public final class TranscriptParsers: @unchecked Sendable {
 
             if type == "user" {
                 if let text = message?["content"] as? String {
-                    let cleaned = HookPayloadParser.cleanUserPrompt(text)
-                    if !cleaned.isEmpty {
-                        if taskPrompt.isEmpty || cleaned.count > 10 {
-                            taskPrompt = cleaned
+                    if text.contains("[Request interrupted by user") {
+                        pendingTools.removeAll()
+                        lastRecordKind = "interrupted"
+                    } else {
+                        let cleaned = HookPayloadParser.cleanUserPrompt(text)
+                        if !cleaned.isEmpty {
+                            pendingTools.removeAll()
+                            lastAssistantText = nil
+                            lastRecordKind = "user_prompt"
+                            if taskPrompt.isEmpty || cleaned.count > 10 {
+                                taskPrompt = cleaned
+                            }
+                            appendEvent(&events, at: ts, kind: "Prompt", summary: HookPayloadParser.singleLinePreview(cleaned))
                         }
-                        appendEvent(&events, at: ts, kind: "Prompt", summary: HookPayloadParser.singleLinePreview(cleaned))
                     }
                 } else if let blocks = message?["content"] as? [[String: Any]] {
                     for block in blocks {
                         let bType = (block["type"] as? String) ?? ""
                         if bType == "text", let text = block["text"] as? String {
-                            let cleaned = HookPayloadParser.cleanUserPrompt(text)
-                            if !cleaned.isEmpty {
-                                if taskPrompt.isEmpty || cleaned.count > 10 {
-                                    taskPrompt = cleaned
+                            if text.contains("[Request interrupted by user") {
+                                pendingTools.removeAll()
+                                lastRecordKind = "interrupted"
+                            } else {
+                                let cleaned = HookPayloadParser.cleanUserPrompt(text)
+                                if !cleaned.isEmpty {
+                                    pendingTools.removeAll()
+                                    lastAssistantText = nil
+                                    lastRecordKind = "user_prompt"
+                                    if taskPrompt.isEmpty || cleaned.count > 10 {
+                                        taskPrompt = cleaned
+                                    }
+                                    appendEvent(&events, at: ts, kind: "Prompt", summary: HookPayloadParser.singleLinePreview(cleaned))
                                 }
-                                appendEvent(&events, at: ts, kind: "Prompt", summary: HookPayloadParser.singleLinePreview(cleaned))
                             }
                         } else if bType == "tool_result" {
-                            if let tid = block["tool_use_id"] as? String, tid == pendingToolID {
-                                pendingToolID = nil
-                                pendingToolName = nil
+                            let resultText = (block["content"] as? String) ?? ""
+                            if resultText.contains("[Request interrupted by user") {
+                                pendingTools.removeAll()
+                                lastRecordKind = "interrupted"
+                            } else if let tid = block["tool_use_id"] as? String, !tid.isEmpty {
+                                pendingTools.removeAll { $0.id == tid }
+                                if pendingTools.isEmpty && lastRecordKind != "interrupted" {
+                                    lastRecordKind = "tool_result"
+                                }
                             } else {
-                                pendingToolID = nil
+                                pendingTools.removeAll()
+                                if lastRecordKind != "interrupted" {
+                                    lastRecordKind = "tool_result"
+                                }
                             }
                         }
                     }
@@ -536,24 +567,42 @@ public final class TranscriptParsers: @unchecked Sendable {
                 if let m = message?["model"] as? String, !m.isEmpty {
                     modelName = m
                 }
+                let stopReason = (message?["stop_reason"] as? String) ?? ""
+                var sawToolUseInMessage = false
+                var sawTextInMessage = false
+
                 if let blocks = message?["content"] as? [[String: Any]] {
                     for block in blocks {
                         let bType = (block["type"] as? String) ?? ""
                         if bType == "text", let text = block["text"] as? String, !text.isEmpty {
                             lastAssistantText = text
+                            sawTextInMessage = true
                             appendEvent(&events, at: ts, kind: "Reply", summary: HookPayloadParser.singleLinePreview(text))
                         } else if bType == "tool_use" {
                             let tName = (block["name"] as? String) ?? "Tool"
                             let tID = (block["id"] as? String) ?? UUID().uuidString
                             let tInput = block["input"] as? [String: Any]
                             let summary = HookPayloadParser.summarizeTool(name: tName, args: tInput)
-                            pendingToolID = tID
-                            pendingToolName = tName
-                            pendingToolSummary = summary
+                            pendingTools.removeAll { $0.id == tID }
+                            pendingTools.append((id: tID, name: tName, summary: summary))
+                            sawToolUseInMessage = true
                             let kind = (tName == "AskUserQuestion" || tName == "ExitPlanMode") ? "Question" : "Tool"
                             appendEvent(&events, at: ts, kind: kind, summary: summary)
                         }
                     }
+                }
+
+                if sawToolUseInMessage {
+                    lastRecordKind = "assistant_tool"
+                } else if sawTextInMessage || stopReason == "end_turn" || stopReason == "stop_sequence" {
+                    pendingTools.removeAll()
+                    lastRecordKind = "assistant_text"
+                }
+            } else if type == "result" || type == "system" {
+                let subtype = (obj["subtype"] as? String) ?? ""
+                if type == "result" || subtype == "turn_duration" || subtype == "stop_hook_summary" {
+                    pendingTools.removeAll()
+                    lastRecordKind = "turn_end"
                 }
             }
         }
@@ -571,21 +620,25 @@ public final class TranscriptParsers: @unchecked Sendable {
         var statusReason = "Turn completed"
         var currentStep: String? = lastAssistantText.map { HookPayloadParser.singleLinePreview($0) }
 
-        if let toolName = pendingToolName {
-            currentStep = pendingToolSummary ?? toolName
-            if toolName == "AskUserQuestion" || toolName == "ExitPlanMode" {
-                status = .needsInput
-                statusReason = "Waiting for user answer"
-            } else if age > 8 && age < 1800 {
+        if let questionTool = pendingTools.first(where: { $0.name == "AskUserQuestion" || $0.name == "ExitPlanMode" }) {
+            currentStep = questionTool.summary
+            status = .needsInput
+            statusReason = "Waiting for user answer"
+        } else if let activeTool = pendingTools.last {
+            currentStep = activeTool.summary
+            if age > 8 && age < 1800 {
                 status = .needsInput
                 statusReason = "Waiting for tool permission or command completion"
             } else if age <= 8 {
                 status = .inProgress
-                statusReason = "Running \(toolName)"
+                statusReason = "Running \(activeTool.name)"
             }
-        } else if age < 45 && lastAssistantText == nil {
+        } else if lastRecordKind == "interrupted" {
+            status = .completed
+            statusReason = "Turn interrupted"
+        } else if (lastRecordKind == "user_prompt" || lastRecordKind == "tool_result") && age < 45 {
             status = .inProgress
-            statusReason = "Processing prompt"
+            statusReason = lastRecordKind == "tool_result" ? "Generating response" : "Processing prompt"
         } else if let text = lastAssistantText?.trimmingCharacters(in: .whitespacesAndNewlines),
                   text.hasSuffix("?"),
                   age < 1800 {
@@ -743,6 +796,9 @@ public final class TranscriptParsers: @unchecked Sendable {
                     if let msg = payload["last_agent_message"] as? String, !msg.isEmpty {
                         currentStep = HookPayloadParser.singleLinePreview(msg)
                     }
+                case "turn_aborted", "task_aborted", "interrupted":
+                    status = .completed
+                    statusReason = "Turn interrupted"
                 case "message":
                     let role = (payload["role"] as? String) ?? ""
                     if role == "user", let content = payload["content"] as? [[String: Any]] {
@@ -759,6 +815,11 @@ public final class TranscriptParsers: @unchecked Sendable {
                             if let text = (item["text"] as? String) ?? (item["output_text"] as? String), !text.isEmpty {
                                 currentStep = HookPayloadParser.singleLinePreview(text)
                             }
+                        }
+                        let phase = (payload["phase"] as? String) ?? ""
+                        if phase == "final_answer" {
+                            status = .completed
+                            statusReason = "Turn completed"
                         }
                     }
                 default:

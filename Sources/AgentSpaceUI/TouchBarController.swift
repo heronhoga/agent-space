@@ -422,7 +422,7 @@ public final class TouchBarController: NSObject, NSTouchBarDelegate {
             borderColor: borderColor,
             borderWidth: borderWidth
         )
-        button.setAccessibilityLabel("\(session.provider.displayName), \(session.effectiveTitle), \(session.status.label). Click to view details.")
+        button.setAccessibilityLabel("\(session.provider.displayName), \(session.effectiveTitle), \(session.status.label). Click to switch to terminal.")
         return button
     }
 

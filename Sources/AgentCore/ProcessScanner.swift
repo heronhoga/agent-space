@@ -12,6 +12,7 @@ public struct LiveAgentProcess: Sendable {
     public var cwd: String?
     public var terminalApp: String?
     public var sessionIDHint: String?
+    public var startedAt: Date?
 
     public init(
         pid: Int32,
@@ -23,7 +24,8 @@ public struct LiveAgentProcess: Sendable {
         commandLine: String,
         cwd: String?,
         terminalApp: String?,
-        sessionIDHint: String? = nil
+        sessionIDHint: String? = nil,
+        startedAt: Date? = nil
     ) {
         self.pid = pid
         self.ppid = ppid
@@ -35,6 +37,19 @@ public struct LiveAgentProcess: Sendable {
         self.cwd = cwd
         self.terminalApp = terminalApp
         self.sessionIDHint = sessionIDHint
+        self.startedAt = startedAt
+    }
+}
+
+public struct HookCallerContext: Sendable {
+    public var agentPID: Int32?
+    public var tty: String?
+    public var terminalApp: String?
+
+    public init(agentPID: Int32? = nil, tty: String? = nil, terminalApp: String? = nil) {
+        self.agentPID = agentPID
+        self.tty = tty
+        self.terminalApp = terminalApp
     }
 }
 
@@ -105,6 +120,7 @@ public struct ProcessScanner {
                 table: table,
                 childrenByPPID: childrenByPPID
             )
+            let startedAt = Self.resolveProcessStartDate(pid: entry.proc.pid)
             return LiveAgentProcess(
                 pid: entry.proc.pid,
                 ppid: entry.proc.ppid,
@@ -115,7 +131,8 @@ public struct ProcessScanner {
                 commandLine: entry.proc.args,
                 cwd: cwd,
                 terminalApp: termApp,
-                sessionIDHint: hint
+                sessionIDHint: hint,
+                startedAt: startedAt
             )
         }
 
@@ -167,6 +184,9 @@ public struct ProcessScanner {
                     if existing.cwd == nil { existing.cwd = proc.cwd }
                     if existing.terminalApp == nil { existing.terminalApp = proc.terminalApp }
                     if existing.sessionIDHint == nil { existing.sessionIDHint = proc.sessionIDHint }
+                    if let s = proc.startedAt {
+                        existing.startedAt = existing.startedAt.map { min($0, s) } ?? s
+                    }
                     if proc.stateFlags.contains("+") && !existing.stateFlags.contains("+") {
                         existing.stateFlags = proc.stateFlags
                     }
@@ -180,6 +200,9 @@ public struct ProcessScanner {
                     if merged.cwd == nil { merged.cwd = proc.cwd }
                     if merged.terminalApp == nil { merged.terminalApp = proc.terminalApp }
                     if merged.sessionIDHint == nil { merged.sessionIDHint = proc.sessionIDHint }
+                    if let s = proc.startedAt {
+                        merged.startedAt = merged.startedAt.map { min($0, s) } ?? s
+                    }
                     if proc.stateFlags.contains("+") && !merged.stateFlags.contains("+") {
                         merged.stateFlags = proc.stateFlags
                     }
@@ -239,6 +262,9 @@ public struct ProcessScanner {
                 if canonical.cwd == nil { canonical.cwd = extra.cwd }
                 if canonical.terminalApp == nil { canonical.terminalApp = extra.terminalApp }
                 if canonical.sessionIDHint == nil { canonical.sessionIDHint = extra.sessionIDHint }
+                if let s = extra.startedAt {
+                    canonical.startedAt = canonical.startedAt.map { min($0, s) } ?? s
+                }
             }
             result.append(canonical)
         }
@@ -285,11 +311,52 @@ public struct ProcessScanner {
                     }
                 }
             }
+            let tokens = text.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\"" || $0 == "'" }).map(String.init)
+            for idx in tokens.indices where (tokens[idx] == "--resume" || tokens[idx] == "--session-id") && idx + 1 < tokens.count {
+                let candidate = tokens[idx + 1]
+                if candidate.count >= 8 && !candidate.hasPrefix("-") {
+                    return "claude-\(candidate)"
+                }
+            }
+            return nil
+
+        case .openai:
+            if let range = text.range(of: "/.codex/sessions/") {
+                let remainder = text[range.upperBound...]
+                let pathToken = remainder.prefix(while: { ch in
+                    ch != " " && ch != "\"" && ch != "'" && ch != "\n" && ch != "\t"
+                })
+                let pathStr = String(pathToken)
+                if pathStr.hasSuffix(".jsonl") {
+                    let stem = URL(fileURLWithPath: pathStr).deletingPathExtension().lastPathComponent
+                    if stem.hasPrefix("rollout-"), stem.count > 36 {
+                        let suffix = String(stem.suffix(36))
+                        if isLikelyUUID(suffix) {
+                            return "codex-\(suffix)"
+                        }
+                    }
+                    if !stem.isEmpty {
+                        return "codex-\(stem)"
+                    }
+                }
+            }
             return nil
 
         default:
             return nil
         }
+    }
+
+    private static func isLikelyUUID(_ s: String) -> Bool {
+        guard s.count == 36 else { return false }
+        for (idx, ch) in s.enumerated() {
+            if idx == 8 || idx == 13 || idx == 18 || idx == 23 {
+                if ch != "-" { return false }
+            } else if !ch.isHexDigit {
+                return false
+            }
+        }
+        return true
     }
 
     private func resolveSessionIDHint(
@@ -320,16 +387,21 @@ public struct ProcessScanner {
             }
         }
 
-        // Check open vnode file descriptors via macOS libproc (zero subprocesses).
+        // Check open vnode file descriptors via macOS libproc (zero subprocesses), including direct children.
         if let fdHint = resolveSessionIDHintFromOpenFiles(pid: pid, provider: provider) {
             return fdHint
+        }
+        for childPID in (childrenByPPID[pid] ?? []).prefix(8) {
+            if let fdHint = resolveSessionIDHintFromOpenFiles(pid: childPID, provider: provider) {
+                return fdHint
+            }
         }
 
         return nil
     }
 
     private func resolveSessionIDHintFromOpenFiles(pid: Int32, provider: AgentProvider) -> String? {
-        guard provider == .antigravity || provider == .claude else { return nil }
+        guard provider == .antigravity || provider == .claude || provider == .openai else { return nil }
         let bufferSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
         guard bufferSize > 0 else { return nil }
 
@@ -460,11 +532,85 @@ public struct ProcessScanner {
         return nil
     }
 
-    private func resolveExecutablePath(pid: Int32) -> String? {
+    private static func resolveBSDInfo(pid: Int32) -> proc_bsdinfo? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let res = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+        guard res == size else { return nil }
+        return info
+    }
+
+    private static func resolveProcessStartDate(pid: Int32) -> Date? {
+        guard let info = resolveBSDInfo(pid: pid), info.pbi_start_tvsec > 0 else {
+            return nil
+        }
+        let secs = TimeInterval(info.pbi_start_tvsec) + TimeInterval(info.pbi_start_tvusec) / 1_000_000.0
+        return Date(timeIntervalSince1970: secs)
+    }
+
+    private static func resolveExecutablePathStatic(pid: Int32) -> String? {
         var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         let len = proc_pidpath(pid, &buffer, UInt32(buffer.count))
         guard len > 0 else { return nil }
         return String(cString: buffer)
+    }
+
+    /// Walks parent PIDs via macOS libproc (zero subprocesses) when `agentspace-cli hook` runs
+    /// so each hooked session deterministically records its owning CLI PID, TTY, and terminal app.
+    public static func resolveCurrentHookCallerContext() -> HookCallerContext {
+        let cliNames: Set<String> = ["claude", "codex", "agy", "aider", "gemini", "goose", "opencode"]
+        var agentPID: Int32?
+        var ttyName: String?
+        var terminalApp: String?
+
+        var cursor = getppid()
+        var visited: Set<Int32> = [getpid()]
+
+        for _ in 0..<18 {
+            guard cursor > 1, visited.insert(cursor).inserted else { break }
+            guard let bsd = resolveBSDInfo(pid: cursor) else { break }
+
+            if ttyName == nil, bsd.e_tdev != 0, bsd.e_tdev != UInt32.max {
+                if let rawDev = devname(dev_t(bitPattern: bsd.e_tdev), S_IFCHR) {
+                    let name = String(cString: rawDev)
+                    if !name.isEmpty && name != "??" {
+                        ttyName = name
+                    }
+                }
+            }
+
+            let execPath = resolveExecutablePathStatic(pid: cursor) ?? ""
+            let execBase = URL(fileURLWithPath: execPath).lastPathComponent.lowercased()
+            let commName: String = {
+                var copy = bsd.pbi_comm
+                return withUnsafePointer(to: &copy) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN) + 1) { cstr in
+                        String(cString: cstr).lowercased()
+                    }
+                }
+            }()
+
+            if !execBase.contains("agentspace") && !commName.contains("agentspace") {
+                if cliNames.contains(execBase) || cliNames.contains(commName) {
+                    // Keep outermost matching CLI ancestor (collapsing wrapper + native child).
+                    if !execPath.contains("language_server") {
+                        agentPID = cursor
+                    }
+                }
+            }
+
+            if terminalApp == nil, !execPath.isEmpty, let app = extractAppName(fromExecutablePath: execPath) {
+                terminalApp = app
+            }
+
+            cursor = Int32(bsd.pbi_ppid)
+        }
+
+        return HookCallerContext(agentPID: agentPID, tty: ttyName, terminalApp: terminalApp)
+    }
+
+    private func resolveExecutablePath(pid: Int32) -> String? {
+        Self.resolveExecutablePathStatic(pid: pid)
     }
 
     private func resolveTerminalAncestor(
@@ -472,8 +618,9 @@ public struct ProcessScanner {
         table: [Int32: RawProc]
     ) -> String? {
         var cursor = startPPID
-        for _ in 0..<16 {
-            if cursor <= 1 { break }
+        var visited: Set<Int32> = []
+        for _ in 0..<18 {
+            if cursor <= 1 || !visited.insert(cursor).inserted { break }
             guard let proc = table[cursor] else { break }
 
             // First try exact kernel executable path via libproc (handles spaces in .app names like
@@ -485,6 +632,20 @@ public struct ProcessScanner {
 
             // Fallback to ps comm + args matching if proc_pidpath is unavailable.
             let combined = "\(proc.comm) \(proc.args)".lowercased()
+            let baseComm = URL(fileURLWithPath: proc.comm).lastPathComponent.lowercased()
+            if (baseComm == "tmux" || baseComm.hasPrefix("tmux:") || baseComm == "screen") && proc.ppid <= 1 {
+                // Hop from detached tmux/screen server daemon to an attached client with a real TTY.
+                if let client = table.values.first(where: { candidate in
+                    candidate.pid != proc.pid
+                        && candidate.ppid > 1
+                        && candidate.tty != "??"
+                        && !candidate.tty.isEmpty
+                        && URL(fileURLWithPath: candidate.comm).lastPathComponent.lowercased().hasPrefix(baseComm == "screen" ? "screen" : "tmux")
+                }) {
+                    cursor = client.ppid
+                    continue
+                }
+            }
             if combined.contains("zed.app") || proc.comm.lowercased() == "zed" || proc.comm.lowercased().hasSuffix("/zed") {
                 return "Zed"
             }

@@ -209,6 +209,7 @@ public struct AgentSession: Identifiable, Codable, Hashable, Sendable {
     public var updatedAt: Date
     public var isSimulated: Bool
     public var recentEvents: [AgentActivityEvent]
+    public var sessionIndexInProject: Int?
 
     public init(
         id: String,
@@ -229,7 +230,8 @@ public struct AgentSession: Identifiable, Codable, Hashable, Sendable {
         startedAt: Date = Date(),
         updatedAt: Date = Date(),
         isSimulated: Bool = false,
-        recentEvents: [AgentActivityEvent] = []
+        recentEvents: [AgentActivityEvent] = [],
+        sessionIndexInProject: Int? = nil
     ) {
         self.id = id
         self.provider = provider
@@ -250,13 +252,15 @@ public struct AgentSession: Identifiable, Codable, Hashable, Sendable {
         self.updatedAt = updatedAt
         self.isSimulated = isSimulated
         self.recentEvents = recentEvents
+        self.sessionIndexInProject = sessionIndexInProject
     }
 
     public var effectiveTitle: String {
-        if isSimulated && !title.hasPrefix("[SIMULATED]") {
-            return "[SIMULATED] \(title)"
+        let baseTitle = sessionIndexInProject.map { "\(title) #\($0)" } ?? title
+        if isSimulated && !baseTitle.hasPrefix("[SIMULATED]") {
+            return "[SIMULATED] \(baseTitle)"
         }
-        return title
+        return baseTitle
     }
 
     public var shortBranchLabel: String? {
@@ -274,9 +278,48 @@ public struct AgentSession: Identifiable, Codable, Hashable, Sendable {
         return String(raw.prefix(13)) + "."
     }
 
+    private var shortMultiSessionCue: String? {
+        let cleanedTask = taskPrompt
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .split(separator: " ")
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let lowerTask = cleanedTask.lowercased()
+        let genericPrompts: Set<String> = [
+            "", "claude", "claude code session", "codex", "openai codex session",
+            "openai codex task", "agy", "antigravity task", "aider", "gemini"
+        ]
+        let isGeneric = genericPrompts.contains(lowerTask)
+            || lowerTask.hasPrefix("antigravity conversation ")
+            || lowerTask.hasSuffix(" task") && lowerTask.count <= 20
+
+        if !isGeneric {
+            if cleanedTask.count <= 11 {
+                return cleanedTask
+            }
+            return String(cleanedTask.prefix(10)).trimmingCharacters(in: .whitespaces) + "."
+        }
+        if let term = terminalApp, !term.isEmpty {
+            return term.count <= 11 ? term : String(term.prefix(10)) + "."
+        }
+        if let tty = tty, !tty.isEmpty {
+            return tty
+        }
+        return shortBranchLabel
+    }
+
     public var touchBarChipTitle: String {
         let base = title.replacingOccurrences(of: "[SIMULATED] ", with: "")
         let prefix = isSimulated ? "[SIM] " : ""
+        if let idx = sessionIndexInProject {
+            let shortRepo = base.count > 9 ? String(base.prefix(8)) + "." : base
+            if let cue = shortMultiSessionCue {
+                return "\(prefix)\(shortRepo) #\(idx) · \(cue)"
+            }
+            return "\(prefix)\(shortRepo) #\(idx)"
+        }
         if let branch = shortBranchLabel,
            branch.caseInsensitiveCompare(base) != .orderedSame {
             let shortRepo = base.count > 10 ? String(base.prefix(9)) + "." : base

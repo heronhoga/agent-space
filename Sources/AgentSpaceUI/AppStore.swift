@@ -105,6 +105,7 @@ public final class AppStore: ObservableObject {
     private var isDiscoveryInFlight: Bool = false
     private var needsFollowUpScan: Bool = false
     private var currentReconcileInterval: TimeInterval = 0
+    private var lastDebouncedDispatchAt: Date = .distantPast
 
     public init(
         coordinator: AgentCoordinator = AgentCoordinator(),
@@ -405,10 +406,10 @@ public final class AppStore: ObservableObject {
     }
 
     private func rescheduleFallbackTimer() {
-        // Primary updates come from macOS FSEvents. Only run a gentle background reconcile
-        // for standalone CLI processes without transcripts and stale-timeout transitions.
+        // Primary updates come from macOS FSEvents. Keep a fast 3s reconcile while any
+        // agent is actively running so process exits / Ctrl+C update promptly, and relax to 30s when idle.
         let hasActiveWork = sessions.contains { $0.status == .inProgress || $0.status == .needsInput }
-        let desiredInterval: TimeInterval = hasActiveWork ? 20.0 : 60.0
+        let desiredInterval: TimeInterval = hasActiveWork ? 3.0 : 30.0
         guard currentReconcileInterval != desiredInterval else { return }
 
         currentReconcileInterval = desiredInterval
@@ -418,19 +419,24 @@ public final class AppStore: ObservableObject {
                 self?.refreshNow(userInitiated: false, includeProcessScan: true)
             }
         }
-        reconcileTimer?.tolerance = desiredInterval * 0.25
+        reconcileTimer?.tolerance = min(0.5, desiredInterval * 0.15)
     }
 
     private func scheduleDebouncedRefresh() {
         debounceWorkItem?.cancel()
+        let now = Date()
+        // Leading-friendly throttle: react within 50ms when idle, or coalesce bursts at 110ms.
+        let delay: TimeInterval = now.timeIntervalSince(lastDebouncedDispatchAt) > 0.20 ? 0.05 : 0.11
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
-                // Reuse cached process table during rapid transcript/hook write bursts.
-                self?.refreshNow(userInitiated: false, includeProcessScan: false)
+                guard let self = self else { return }
+                self.lastDebouncedDispatchAt = Date()
+                // Reuse short-TTL cached process table during rapid transcript/hook write bursts.
+                self.refreshNow(userInitiated: false, includeProcessScan: false)
             }
         }
         debounceWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func setupFileSystemWatcher() {
@@ -454,7 +460,7 @@ public final class AppStore: ObservableObject {
         let uniquePaths = Array(Set(candidates)).sorted()
         guard !uniquePaths.isEmpty else { return }
 
-        let watcher = RecursiveDirectoryWatcher(paths: uniquePaths, latency: 0.5) { [weak self] in
+        let watcher = RecursiveDirectoryWatcher(paths: uniquePaths, latency: 0.08) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.scheduleDebouncedRefresh()
             }

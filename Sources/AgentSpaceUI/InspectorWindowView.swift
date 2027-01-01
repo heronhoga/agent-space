@@ -520,6 +520,15 @@ public struct InspectorWindowView: View {
         if session.workspacePath != nil {
             items.append(session.workspaceDisplayPath)
         }
+        if let term = session.terminalApp, !term.isEmpty {
+            if let tty = session.tty, !tty.isEmpty {
+                items.append("\(term) (\(tty))")
+            } else {
+                items.append(term)
+            }
+        } else if let tty = session.tty, !tty.isEmpty {
+            items.append(tty)
+        }
         if let pid = session.pid {
             items.append("PID \(pid)")
         }

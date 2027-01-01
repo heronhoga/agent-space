@@ -34,19 +34,50 @@ public final class InspectorWindow: NSWindow {
 
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    public let store = AppStore()
+    public let store: AppStore
     public let touchBarController = TouchBarController()
     public var menuBarController: MenuBarController?
     public var window: InspectorWindow?
     private var launchAtLoginMenuItem: NSMenuItem?
+    private var isRelaunchOnLoginDisabled = false
     private var cancellables: Set<AnyCancellable> = []
 
-    public override init() {
+    /// Overridable terminal-focus action (defaults to `store.goToTerminal(for:)`).
+    public var terminalFocusAction: ((AgentSession) -> Void)?
+
+    public nonisolated static let showInspectorNotification = Notification.Name("com.hoga.agentspace.showInspector")
+    public nonisolated static let reattachTouchBarNotification = Notification.Name("com.hoga.agentspace.reattachTouchBar")
+
+    public convenience override init() {
+        self.init(store: AppStore())
+    }
+
+    public init(store: AppStore) {
+        self.store = store
         super.init()
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        DistributedNotificationCenter.default().addObserver(
+            forName: Self.showInspectorNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.presentInspectorWindow(selectingSessionID: nil)
+            }
+        }
+        DistributedNotificationCenter.default().addObserver(
+            forName: Self.reattachTouchBarNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.touchBarController.reattachIfPinned()
+            }
+        }
         NSApp.setActivationPolicy(.regular)
+        syncRelaunchOnLoginPolicy(launchAtLoginEnabled: store.isLaunchAtLoginEnabled)
         setupMainMenu()
 
         let menuBar = MenuBarController()
@@ -119,7 +150,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
 
         touchBarController.onSelectSession = { [weak self] sessionID in
-            self?.presentInspectorWindow(selectingSessionID: sessionID)
+            self?.focusTerminalFromTouchBar(sessionID: sessionID)
         }
 
         touchBarController.onOpenInspector = { [weak self] in
@@ -167,6 +198,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         store.$isLaunchAtLoginEnabled
             .sink { [weak self] enabled in
                 guard let self = self else { return }
+                self.syncRelaunchOnLoginPolicy(launchAtLoginEnabled: enabled)
                 self.launchAtLoginMenuItem?.state = enabled ? .on : .off
                 self.menuBarController?.update(
                     sessions: self.store.sessions,
@@ -209,6 +241,33 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private func applyWindowAppearance(_ mode: AppThemeMode) {
         let appearanceName: NSAppearance.Name = (mode == .dark) ? .darkAqua : .aqua
         window?.appearance = NSAppearance(named: appearanceName)
+    }
+
+    private func syncRelaunchOnLoginPolicy(launchAtLoginEnabled: Bool) {
+        // When Launch at Login (launchd LaunchAgent) is enabled, opt out of macOS Resume
+        // ("Reopen windows when logging back in") so loginwindow doesn't spawn a second instance on reboot.
+        if launchAtLoginEnabled && !isRelaunchOnLoginDisabled {
+            NSApp.disableRelaunchOnLogin()
+            isRelaunchOnLoginDisabled = true
+        } else if !launchAtLoginEnabled && isRelaunchOnLoginDisabled {
+            NSApp.enableRelaunchOnLogin()
+            isRelaunchOnLoginDisabled = false
+        }
+    }
+
+    public func focusTerminalFromTouchBar(sessionID: String) {
+        store.selectSession(id: sessionID)
+        guard let session = store.sessions.first(where: { $0.id == sessionID }) else {
+            return
+        }
+        if let customAction = terminalFocusAction {
+            customAction(session)
+        } else {
+            store.goToTerminal(for: session)
+        }
+        if store.isGlobalTouchBarPinned {
+            touchBarController.reattachIfPinned()
+        }
     }
 
     public func presentInspectorWindow(selectingSessionID sessionID: String?) {

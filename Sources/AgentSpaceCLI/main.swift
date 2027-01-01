@@ -143,10 +143,12 @@ enum CLI {
         }
 
         if !rawData.isEmpty {
+            let callerContext = ProcessScanner.resolveCurrentHookCallerContext()
             if let session = try? HookPayloadParser.parseHook(
                 providerHint: providerHint,
                 rawData: rawData,
-                existingStore: store
+                existingStore: store,
+                callerContext: callerContext
             ) {
                 try? store.saveSession(session)
             }

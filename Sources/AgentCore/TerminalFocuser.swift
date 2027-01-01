@@ -39,9 +39,13 @@ public enum TerminalFocuser {
                     appName: displayName,
                     workspaceDirectoryURL: workspaceDirURL,
                     workspaceName: workspaceName,
-                    tty: session.tty
+                    tty: session.tty,
+                    provider: session.provider
                 )
                 if focusedSpecificWindow, let folderName = workspaceDirURL?.lastPathComponent, !folderName.isEmpty {
+                    if let tty = session.tty, !tty.isEmpty {
+                        return "Switched to \(displayName) (\(folderName) · \(tty))"
+                    }
                     return "Switched to \(displayName) (\(folderName))"
                 }
                 return "Switched to \(displayName)"
@@ -133,6 +137,37 @@ public enum TerminalFocuser {
         return false
     }
 
+    /// Boundary-safe check matching a TTY token (e.g. `"ttys003"`) inside a window or tab title
+    /// so `"ttys003"` matches `"/dev/ttys003"` or `"zsh (ttys003)"` without matching `"ttys0031"`.
+    public static func textMatchesTTY(_ text: String, tty: String) -> Bool {
+        let cleanTTY = tty.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !cleanTTY.isEmpty else { return false }
+        var searchRange = text.startIndex..<text.endIndex
+        while let match = text.range(of: cleanTTY, options: [.caseInsensitive], range: searchRange) {
+            let beforeOK: Bool = {
+                guard match.lowerBound > text.startIndex else { return true }
+                let prev = text[text.index(before: match.lowerBound)]
+                return !prev.isLetter && !prev.isNumber
+            }()
+            let afterOK: Bool = {
+                guard match.upperBound < text.endIndex else { return true }
+                let next = text[match.upperBound]
+                return !next.isLetter && !next.isNumber
+            }()
+            if beforeOK && afterOK {
+                return true
+            }
+            searchRange = match.upperBound..<text.endIndex
+        }
+        return false
+    }
+
+    private enum AXFocusResult {
+        case none
+        case matchedExactSession
+        case matchedWorkspace
+    }
+
     private static func existingWorkspaceDirectoryURL(for path: String?) -> URL? {
         guard let path = path?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else {
             return nil
@@ -149,20 +184,39 @@ public enum TerminalFocuser {
         appName: String,
         workspaceDirectoryURL: URL?,
         workspaceName: String,
-        tty: String?
+        tty: String?,
+        provider: AgentProvider
     ) -> Bool {
         if app.isHidden {
             app.unhide()
         }
 
-        // 1. If Accessibility permission is already granted (no prompt), try raising the exact window.
-        let raisedViaAX = raiseMatchingWindowIfAccessible(
+        // 1. For Terminal.app and iTerm2, select the exact tab/pane & window matching /dev/<tty> when available.
+        if selectTerminalTabByTTYIfSupported(bundleIdentifier: app.bundleIdentifier, tty: tty) {
+            app.activate(options: [.activateIgnoringOtherApps])
+            return true
+        }
+
+        // 2. If Accessibility permission is already granted (no prompt), try raising the exact TTY tab/window first,
+        //    then provider-command-matched window, then workspace-matched window.
+        let axResult = raiseMatchingWindowIfAccessible(
             pid: app.processIdentifier,
             workspaceName: workspaceName,
-            tty: tty
+            tty: tty,
+            provider: provider
         )
+        if axResult == .matchedExactSession {
+            if let bundleURL = app.bundleURL {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                config.createsNewApplicationInstance = false
+                NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { _, _ in }
+            }
+            app.activate(options: [.activateIgnoringOtherApps])
+            return true
+        }
 
-        // 2. For workspace editors (Zed, VS Code, Cursor, etc.), open the workspace directory in the
+        // 3. For workspace editors (Zed, VS Code, Cursor, etc.), open the workspace directory in the
         //    already-running editor so it focuses the exact window even across macOS Spaces.
         if let bundleURL = app.bundleURL,
            let workspaceURL = workspaceDirectoryURL,
@@ -184,45 +238,211 @@ public enum TerminalFocuser {
             NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { _, _ in }
         }
         app.activate(options: [.activateIgnoringOtherApps])
-        return raisedViaAX
+        return axResult != .none
+    }
+
+    private static func selectTerminalTabByTTYIfSupported(bundleIdentifier: String?, tty: String?) -> Bool {
+        guard let bid = bundleIdentifier?.lowercased(),
+              let rawTTY = tty?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawTTY.isEmpty else {
+            return false
+        }
+
+        let strippedTTY = rawTTY.hasPrefix("/dev/") ? String(rawTTY.dropFirst(5)) : rawTTY
+        guard !strippedTTY.isEmpty,
+              strippedTTY.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) else {
+            return false
+        }
+
+        let devPath = "/dev/\(strippedTTY)"
+        let scriptSource: String
+
+        if bid == "com.apple.terminal" {
+            scriptSource = """
+            tell application id "com.apple.Terminal"
+                repeat with w in windows
+                    repeat with t in tabs of w
+                        if tty of t is "\(devPath)" then
+                            set selected tab of w to t
+                            set miniaturized of w to false
+                            set index of w to 1
+                            activate
+                            return "matched"
+                        end if
+                    end repeat
+                end repeat
+            end tell
+            return ""
+            """
+        } else if bid == "com.googlecode.iterm2" {
+            scriptSource = """
+            tell application id "com.googlecode.iterm2"
+                repeat with w in windows
+                    repeat with t in tabs of w
+                        repeat with s in sessions of t
+                            if tty of s is "\(devPath)" then
+                                select w
+                                select t
+                                select s
+                                activate
+                                return "matched"
+                            end if
+                        end repeat
+                    end repeat
+                end repeat
+            end tell
+            return ""
+            """
+        } else {
+            return false
+        }
+
+        guard let script = NSAppleScript(source: scriptSource) else {
+            return false
+        }
+        var errorInfo: NSDictionary?
+        let output = script.executeAndReturnError(&errorInfo)
+        return errorInfo == nil && output.stringValue == "matched"
+    }
+
+    private static func providerCommandKeywords(for provider: AgentProvider) -> [String] {
+        switch provider {
+        case .claude: return ["claude"]
+        case .openai: return ["codex"]
+        case .antigravity: return ["agy", "antigravity"]
+        case .gemini: return ["gemini"]
+        case .aider: return ["aider"]
+        case .cursor: return ["cursor"]
+        case .custom(let name):
+            let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return cleaned.isEmpty ? [] : [cleaned]
+        }
+    }
+
+    private static func collectAXTabs(in element: AXUIElement, depth: Int = 0) -> [(tab: AXUIElement, title: String)] {
+        guard depth <= 3 else { return [] }
+        var found: [(AXUIElement, String)] = []
+
+        var tabsValue: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXTabsAttribute as CFString, &tabsValue) == .success,
+           let tabs = tabsValue as? [AXUIElement] {
+            for tab in tabs {
+                var titleVal: CFTypeRef?
+                if AXUIElementCopyAttributeValue(tab, kAXTitleAttribute as CFString, &titleVal) == .success,
+                   let title = titleVal as? String, !title.isEmpty {
+                    found.append((tab, title))
+                }
+            }
+        }
+
+        var childrenValue: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenValue) == .success,
+           let children = childrenValue as? [AXUIElement] {
+            for child in children.prefix(24) {
+                var roleVal: CFTypeRef?
+                let role = (AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleVal) == .success)
+                    ? (roleVal as? String ?? "")
+                    : ""
+                if role == "AXTabGroup" || role == "AXToolbar" || role == "AXGroup" || role == "AXSplitGroup" {
+                    found.append(contentsOf: collectAXTabs(in: child, depth: depth + 1))
+                } else if role == "AXRadioButton" && depth >= 1 {
+                    var titleVal: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(child, kAXTitleAttribute as CFString, &titleVal) == .success,
+                       let title = titleVal as? String, !title.isEmpty {
+                        found.append((child, title))
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
+    private static func focusAXWindow(_ targetWindow: AXUIElement, in axApp: AXUIElement, pressingTab tab: AXUIElement? = nil) {
+        if let tab = tab {
+            AXUIElementPerformAction(tab, kAXPressAction as CFString)
+        }
+        AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString)
+        AXUIElementSetAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, targetWindow)
     }
 
     private static func raiseMatchingWindowIfAccessible(
         pid: pid_t,
         workspaceName: String,
-        tty: String?
-    ) -> Bool {
-        guard AXIsProcessTrusted() else { return false }
+        tty: String?,
+        provider: AgentProvider
+    ) -> AXFocusResult {
+        guard AXIsProcessTrusted() else { return .none }
 
         let axApp = AXUIElementCreateApplication(pid)
         var windowsValue: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsValue)
         guard err == .success, let windows = windowsValue as? [AXUIElement], !windows.isEmpty else {
-            return false
+            return .none
         }
 
-        var matchedWindow: AXUIElement?
-        for win in windows {
+        struct WindowEntry {
+            let window: AXUIElement
+            let title: String
+            let tabs: [(tab: AXUIElement, title: String)]
+        }
+
+        let entries: [WindowEntry] = windows.map { win in
             var titleValue: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleValue) == .success,
-                  let title = titleValue as? String,
-                  !title.isEmpty else {
-                continue
-            }
-            if windowTitleMatchesWorkspace(title, workspaceName: workspaceName) {
-                matchedWindow = win
-                break
-            }
-            if let tty = tty, !tty.isEmpty, title.localizedCaseInsensitiveContains(tty) {
-                matchedWindow = win
-                break
+            let title = (AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleValue) == .success)
+                ? (titleValue as? String ?? "")
+                : ""
+            return WindowEntry(window: win, title: title, tabs: collectAXTabs(in: win))
+        }
+
+        // Priority 1: Exact TTY match on a tab or window title (disambiguates 2 terminals on the same project).
+        if let tty = tty, !tty.isEmpty {
+            for entry in entries {
+                if let matchingTab = entry.tabs.first(where: { textMatchesTTY($0.title, tty: tty) }) {
+                    focusAXWindow(entry.window, in: axApp, pressingTab: matchingTab.tab)
+                    return .matchedExactSession
+                }
+                if textMatchesTTY(entry.title, tty: tty) {
+                    focusAXWindow(entry.window, in: axApp)
+                    return .matchedExactSession
+                }
             }
         }
 
-        guard let targetWindow = matchedWindow else { return false }
-        AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString)
-        AXUIElementSetAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, targetWindow)
-        return true
+        let cmdKeywords = providerCommandKeywords(for: provider)
+
+        // Priority 2: Workspace match + provider command keyword match on tab or window title.
+        for entry in entries where windowTitleMatchesWorkspace(entry.title, workspaceName: workspaceName) {
+            if let cmdTab = entry.tabs.first(where: { tab in
+                cmdKeywords.contains(where: { tab.title.localizedCaseInsensitiveContains($0) })
+            }) {
+                focusAXWindow(entry.window, in: axApp, pressingTab: cmdTab.tab)
+                return .matchedExactSession
+            }
+            if cmdKeywords.contains(where: { entry.title.localizedCaseInsensitiveContains($0) }) {
+                focusAXWindow(entry.window, in: axApp)
+                return .matchedExactSession
+            }
+        }
+
+        // Priority 3: Tab matching workspace + command keyword even when main window title shows active tab only.
+        for entry in entries {
+            if let wsTab = entry.tabs.first(where: { tab in
+                windowTitleMatchesWorkspace(tab.title, workspaceName: workspaceName)
+                    && (cmdKeywords.isEmpty || cmdKeywords.contains(where: { tab.title.localizedCaseInsensitiveContains($0) }))
+            }) {
+                focusAXWindow(entry.window, in: axApp, pressingTab: wsTab.tab)
+                return .matchedWorkspace
+            }
+        }
+
+        // Priority 4: Standard boundary-safe workspace window title match.
+        if let wsEntry = entries.first(where: { windowTitleMatchesWorkspace($0.title, workspaceName: workspaceName) }) {
+            focusAXWindow(wsEntry.window, in: axApp)
+            return .matchedWorkspace
+        }
+
+        return .none
     }
 
     private static func knownBundleIDs(for appName: String) -> [String] {
@@ -294,8 +514,13 @@ public enum TerminalFocuser {
             list.append((explicit, knownBundleIDs(for: explicit)))
         }
 
-        let isAntigravityCLI = session.transcriptPath?.contains("/antigravity-cli/") == true
-        if session.provider == .antigravity && !isAntigravityCLI {
+        let isAntigravityIDE = (session.transcriptPath?.contains("/antigravity-ide/") == true)
+            || (session.transcriptPath?.contains("/.gemini/antigravity/brain/") == true)
+        let isLikelyCLI = (session.transcriptPath?.contains("/antigravity-cli/") == true)
+            || session.tty != nil
+            || session.pid != nil
+            || session.source == .process
+        if session.provider == .antigravity && (isAntigravityIDE || !isLikelyCLI) {
             list.append(("Antigravity", knownBundleIDs(for: "Antigravity")))
         }
         if session.provider == .cursor {

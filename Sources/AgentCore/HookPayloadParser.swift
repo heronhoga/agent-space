@@ -26,7 +26,8 @@ public enum HookPayloadParser {
     public static func parseHook(
         providerHint: String,
         rawData: Data,
-        existingStore: AgentEventStore
+        existingStore: AgentEventStore,
+        callerContext: HookCallerContext? = nil
     ) throws -> AgentSession {
         guard let obj = try JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
             throw NSError(domain: "HookPayloadParser", code: 1, userInfo: [
@@ -34,16 +35,24 @@ public enum HookPayloadParser {
             ])
         }
 
+        var session: AgentSession
         switch providerHint.lowercased() {
         case "claude", "claude-code":
-            return buildClaudeSession(json: obj, store: existingStore)
+            session = buildClaudeSession(json: obj, store: existingStore)
         case "antigravity", "agy":
-            return buildAntigravitySession(json: obj, store: existingStore)
+            session = buildAntigravitySession(json: obj, store: existingStore)
         case "codex", "openai":
-            return buildCodexSession(json: obj, store: existingStore)
+            session = buildCodexSession(json: obj, store: existingStore)
         default:
-            return buildGenericSession(providerHint: providerHint, json: obj, store: existingStore)
+            session = buildGenericSession(providerHint: providerHint, json: obj, store: existingStore)
         }
+
+        if let ctx = callerContext {
+            if let pid = ctx.agentPID { session.pid = pid }
+            if let tty = ctx.tty { session.tty = tty }
+            if let term = ctx.terminalApp { session.terminalApp = term }
+        }
+        return session
     }
 
     private static func buildClaudeSession(json: [String: Any], store: AgentEventStore) -> AgentSession {

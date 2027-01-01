@@ -109,6 +109,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
     <string>${BUILD_NUM}</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
+    <key>LSMultipleInstancesProhibited</key>
+    <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

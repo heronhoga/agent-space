@@ -6,11 +6,14 @@ APP_SRC="$ROOT_DIR/dist/AgentSpace.app"
 EXPECTED_VERSION="${APP_VERSION:-$("$ROOT_DIR/scripts/version.sh" current)}"
 
 NEED_BUILD=0
-if [ ! -d "$APP_SRC" ]; then
+BUNDLED_BIN="$APP_SRC/Contents/MacOS/AgentSpace"
+if [ ! -d "$APP_SRC" ] || [ ! -x "$BUNDLED_BIN" ]; then
     NEED_BUILD=1
 elif [ -f "$APP_SRC/Contents/Info.plist" ]; then
     BUNDLED_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_SRC/Contents/Info.plist" 2>/dev/null || true)"
     if [ "$BUNDLED_VERSION" != "$EXPECTED_VERSION" ]; then
+        NEED_BUILD=1
+    elif [ -n "$(find "$ROOT_DIR/Sources" "$ROOT_DIR/Package.swift" "$ROOT_DIR/VERSION" "$ROOT_DIR/scripts/build-app.sh" -newer "$BUNDLED_BIN" -print -quit 2>/dev/null)" ]; then
         NEED_BUILD=1
     fi
 fi
@@ -28,9 +31,11 @@ fi
 
 DEST_APP="$DEST_DIR/AgentSpace.app"
 
-# Quit any running instance (including legacy Agent TouchBar) before replacing the bundle.
+# Quit any running instance (including legacy Agent TouchBar or launchd-spawned copies) before replacing the bundle.
 osascript -e 'tell application "AgentSpace" to quit' >/dev/null 2>&1 || true
 osascript -e 'tell application "Agent TouchBar" to quit' >/dev/null 2>&1 || true
+sleep 0.3
+pkill -x AgentSpace >/dev/null 2>&1 || true
 
 rm -rf "$DEST_APP"
 cp -R "$APP_SRC" "$DEST_APP"

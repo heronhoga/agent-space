@@ -12,7 +12,7 @@ public final class AgentCoordinator: @unchecked Sendable {
     private var lastProcScanAt: Date = .distantPast
     private var rememberedTerminalApps: [String: String] = [:]
     private var rememberedSessionForPID: [Int32: String] = [:]
-    private let processCacheTTL: TimeInterval = 10.0
+    private let processCacheTTL: TimeInterval = 2.5
 
     public init(
         eventStore: AgentEventStore = AgentEventStore(),
@@ -53,37 +53,71 @@ public final class AgentCoordinator: @unchecked Sendable {
         }
 
         let now = Date()
+        procCacheLock.lock()
+        let previouslyBoundSessionIDs = Set(rememberedSessionForPID.values)
+        procCacheLock.unlock()
+
         var procResult = resolveLiveProcesses(forceRefresh: includeProcessScan)
+
+        func runAttachmentPass(using scan: (processes: [LiveAgentProcess], succeeded: Bool)) -> (
+            map: [String: AgentSession],
+            unmatched: [LiveAgentProcess],
+            deadExplicitPIDKeys: Set<String>
+        ) {
+            var working = byID
+            var deadKeys: Set<String> = []
+            if scan.succeeded {
+                let livePIDs = Set(scan.processes.map { $0.pid })
+                for (key, var session) in working {
+                    if let explicitPID = session.pid, !livePIDs.contains(explicitPID) {
+                        deadKeys.insert(key)
+                        session.pid = nil
+                        working[key] = session
+                    }
+                }
+            }
+            let unmatched = attachLiveProcesses(scan.processes, to: &working, now: now)
+            return (working, unmatched, deadKeys)
+        }
 
         // Pair live processes 1-to-1 with matching sessions across multiple tiers so 1 terminal
         // never splits into both a transcript session and a duplicate standalone process session.
-        var workingMap = byID
-        var unmatchedProcs = attachLiveProcesses(procResult.processes, to: &workingMap, now: now)
+        var pass = runAttachmentPass(using: procResult)
 
-        // If we reused a cached process list and an active CLI transcript has no live process,
-        // run one fresh process scan before deciding whether that transcript is orphaned/exited.
+        // If we reused a cached process list and an active CLI session has no live process,
+        // run one fresh process scan before deciding whether that session is orphaned/exited.
         if !includeProcessScan && processProvider == nil {
-            let hasUnmatchedActiveCLI = workingMap.values.contains { session in
-                Self.isUnmatchedActiveCLITranscript(session)
+            let hasUnmatchedActiveCLI = pass.map.contains { key, session in
+                Self.isUnmatchedActiveCLISession(
+                    session,
+                    hadDeadExplicitPID: pass.deadExplicitPIDKeys.contains(key),
+                    wasPreviouslyBoundToPID: previouslyBoundSessionIDs.contains(key)
+                )
             }
             if hasUnmatchedActiveCLI {
                 procResult = resolveLiveProcesses(forceRefresh: true)
-                workingMap = byID
-                unmatchedProcs = attachLiveProcesses(procResult.processes, to: &workingMap, now: now)
+                pass = runAttachmentPass(using: procResult)
             }
         }
 
-        byID = workingMap
+        byID = pass.map
+        let unmatchedProcs = pass.unmatched
 
-        // When the OS process scan succeeded, any CLI transcript still marked active/needsInput
-        // with no live process backing it (e.g. Ctrl+C'd / exited terminal, `/new` replacement,
-        // or subagent log) cannot be actively running — mark it ended so 1 terminal never shows
-        // 2 running agents.
+        // When the OS process scan succeeded, any CLI session still marked active/needsInput
+        // with no live process backing it (e.g. Ctrl+C'd / closed terminal, `/new` replacement,
+        // or subagent log) cannot be actively running — mark it ended.
         if procResult.succeeded {
-            for (key, var session) in byID where Self.isUnmatchedActiveCLITranscript(session) {
+            for (key, var session) in byID where Self.isUnmatchedActiveCLISession(
+                session,
+                hadDeadExplicitPID: pass.deadExplicitPIDKeys.contains(key),
+                wasPreviouslyBoundToPID: previouslyBoundSessionIDs.contains(key)
+            ) {
                 session.status = .completed
                 session.statusReason = "Session ended (no active process)"
                 byID[key] = session
+                if session.source == .hook {
+                    try? eventStore.saveSession(session)
+                }
             }
         }
 
@@ -124,7 +158,7 @@ public final class AgentCoordinator: @unchecked Sendable {
             byID[session.id] = session
         }
 
-        let filtered = byID.values.compactMap { rawSession -> AgentSession? in
+        var filtered = byID.values.compactMap { rawSession -> AgentSession? in
             if let dismissedAt = dismissed[rawSession.id] {
                 // Re-surface a previously dismissed session if new activity arrived after dismissal.
                 guard rawSession.updatedAt > dismissedAt.addingTimeInterval(2) else {
@@ -132,6 +166,7 @@ public final class AgentCoordinator: @unchecked Sendable {
                 }
             }
             var session = rawSession
+            session.sessionIndexInProject = nil
             if let term = session.terminalApp {
                 procCacheLock.lock()
                 rememberedTerminalApps[session.id] = term
@@ -146,6 +181,24 @@ public final class AgentCoordinator: @unchecked Sendable {
                 session.gitBranch = GitBranchResolver.branch(forWorkspace: ws)
             }
             return session
+        }
+
+        // Assign stable #1, #2, ... project session indices whenever 2+ visible sessions share the same project title.
+        var groupsByTitle: [String: [Int]] = [:]
+        for idx in filtered.indices {
+            let groupKey = "\(filtered[idx].isSimulated ? "sim" : "live"):\(filtered[idx].title.lowercased())"
+            groupsByTitle[groupKey, default: []].append(idx)
+        }
+        for (_, indices) in groupsByTitle where indices.count >= 2 {
+            let ordered = indices.sorted { lhs, rhs in
+                if filtered[lhs].startedAt != filtered[rhs].startedAt {
+                    return filtered[lhs].startedAt < filtered[rhs].startedAt
+                }
+                return filtered[lhs].id < filtered[rhs].id
+            }
+            for (rank, sessionIdx) in ordered.enumerated() {
+                filtered[sessionIdx].sessionIndexInProject = rank + 1
+            }
         }
 
         let sorted = filtered.sorted { lhs, rhs in
@@ -183,11 +236,22 @@ public final class AgentCoordinator: @unchecked Sendable {
         return scanned
     }
 
-    private static func isUnmatchedActiveCLITranscript(_ session: AgentSession) -> Bool {
-        guard session.source == .transcript,
-              !session.isSimulated,
+    private static func isUnmatchedActiveCLISession(
+        _ session: AgentSession,
+        hadDeadExplicitPID: Bool,
+        wasPreviouslyBoundToPID: Bool
+    ) -> Bool {
+        guard !session.isSimulated,
               session.pid == nil,
               isActive(session.status) else {
+            return false
+        }
+
+        if session.source == .hook {
+            return hadDeadExplicitPID || wasPreviouslyBoundToPID
+        }
+
+        guard session.source == .transcript else {
             return false
         }
         switch session.provider {
@@ -201,8 +265,30 @@ public final class AgentCoordinator: @unchecked Sendable {
         }
     }
 
+    private static func isEligibleForCLIProcess(_ session: AgentSession, proc: LiveAgentProcess) -> Bool {
+        guard !session.isSimulated, session.provider == proc.provider else {
+            return false
+        }
+        if proc.provider == .antigravity, let tp = session.transcriptPath {
+            if tp.contains("/antigravity-ide/") || tp.contains("/.gemini/antigravity/brain/") {
+                return false
+            }
+        }
+        return true
+    }
+
     private func merge(explicit: AgentSession, transcript: AgentSession) -> AgentSession {
-        let preferExplicitStatus = explicit.updatedAt >= transcript.updatedAt.addingTimeInterval(-5)
+        let preferExplicitStatus: Bool = {
+            if explicit.updatedAt >= transcript.updatedAt {
+                return true
+            }
+            // Only allow a 1-second grace window when the explicit hook is already in a completed/waiting/error
+            // state; never let an older inProgress hook mask a newer completed transcript.
+            if explicit.status != .inProgress && explicit.updatedAt >= transcript.updatedAt.addingTimeInterval(-1.0) {
+                return true
+            }
+            return false
+        }()
         var merged = explicit
         if !preferExplicitStatus {
             merged.status = transcript.status
@@ -239,6 +325,33 @@ public final class AgentCoordinator: @unchecked Sendable {
         var matchedProcIndices: Set<Int> = []
         var newPIDBindings: [Int32: String] = [:]
 
+        let procIndexByPID: [Int32: Int] = Dictionary(
+            uniqueKeysWithValues: liveProcs.enumerated().map { ($0.element.pid, $0.offset) }
+        )
+
+        // Track which existing sessions already belong to a currently live PID (either via
+        // remembered binding or explicit hook PID) so an idle sibling process in the same
+        // project never steals an active session away from its actual live process.
+        var reservedOwnerForSession: [String: Int32] = [:]
+        var pidOwnsExistingSession: Set<Int32> = []
+        for (pid, sessKey) in rememberedMap {
+            if procIndexByPID[pid] != nil, let sess = byID[sessKey], !sess.isSimulated {
+                reservedOwnerForSession[sessKey] = pid
+                pidOwnsExistingSession.insert(pid)
+            }
+        }
+        for (sessKey, sess) in byID where !sess.isSimulated {
+            if let pid = sess.pid, procIndexByPID[pid] != nil {
+                if let prevKey = rememberedMap[pid], prevKey != sessKey,
+                   let prevSess = byID[prevKey], Self.isActive(prevSess.status) && !Self.isActive(sess.status) {
+                    // Keep active remembered owner over an older completed session sharing the same PID after `/new`.
+                } else {
+                    reservedOwnerForSession[sessKey] = pid
+                }
+                pidOwnsExistingSession.insert(pid)
+            }
+        }
+
         var normalizedSessionPaths: [String: String] = [:]
         for (key, session) in byID {
             if let norm = Self.normalizePath(session.workspacePath) {
@@ -246,6 +359,16 @@ public final class AgentCoordinator: @unchecked Sendable {
             }
         }
         let normalizedProcPaths: [String?] = liveProcs.map { Self.normalizePath($0.cwd) }
+
+        func isReservedByAnotherUnmatchedProc(sessionKey: String, candidatePID: Int32) -> Bool {
+            guard let ownerPID = reservedOwnerForSession[sessionKey],
+                  ownerPID != candidatePID,
+                  let ownerIdx = procIndexByPID[ownerPID],
+                  !matchedProcIndices.contains(ownerIdx) else {
+                return false
+            }
+            return true
+        }
 
         func bind(procIndex: Int, sessionKey: String) {
             let proc = liveProcs[procIndex]
@@ -270,22 +393,78 @@ public final class AgentCoordinator: @unchecked Sendable {
                 }
             }
 
-            // Only keep a very recently updated completed transcript active on high CPU
-            // (never resurrect an older finished conversation into a second running agent).
-            if s.status == .completed && proc.cpuPercent >= 2.0 && now.timeIntervalSince(s.updatedAt) < 90 {
-                s.status = .inProgress
-                s.statusReason = "Process actively executing (\(String(format: "%.1f%%", proc.cpuPercent)) CPU)"
-            }
+            // Note: Do NOT override `s.status == .completed` back to `.inProgress` based on
+            // `ps` CPU percentage — `ps -o pcpu` is a decayed historical average that stays >= 2%
+            // for several seconds after a turn finishes (and would also falsely resurrect a
+            // completed sibling session when multiple sessions run in the same project).
 
             byID[sessionKey] = s
             claimedSessions.insert(sessionKey)
             matchedProcIndices.insert(procIndex)
             newPIDBindings[proc.pid] = sessionKey
+
+            // Ensure no other unclaimed session retains a stale copy of this now-claimed PID.
+            for (otherKey, var otherSession) in byID where otherKey != sessionKey && otherSession.pid == proc.pid {
+                otherSession.pid = nil
+                byID[otherKey] = otherSession
+            }
         }
 
-        // Phase A: Pair ALL active sessions (inProgress / needsInput) across every tier FIRST
-        // so an old completed session in the same workspace can never steal a live PID from a
-        // brand-new active conversation whose workspace is still nil or inferred as a parent dir.
+        struct ScoredMatch {
+            let procIndex: Int
+            let sessionKey: String
+            let exactRemembered: Int
+            let procIsUnboundNew: Int
+            let pathDepth: Int
+            let launchedTogether: Int
+            let cpu: Double
+            let negStartDelta: Double
+            let updatedAt: Date
+
+            static func isHigherPriority(_ lhs: ScoredMatch, _ rhs: ScoredMatch) -> Bool {
+                if lhs.exactRemembered != rhs.exactRemembered { return lhs.exactRemembered > rhs.exactRemembered }
+                if lhs.procIsUnboundNew != rhs.procIsUnboundNew { return lhs.procIsUnboundNew > rhs.procIsUnboundNew }
+                if lhs.pathDepth != rhs.pathDepth { return lhs.pathDepth > rhs.pathDepth }
+                if lhs.launchedTogether != rhs.launchedTogether { return lhs.launchedTogether > rhs.launchedTogether }
+                if lhs.cpu != rhs.cpu { return lhs.cpu > rhs.cpu }
+                if lhs.negStartDelta != rhs.negStartDelta { return lhs.negStartDelta > rhs.negStartDelta }
+                return lhs.updatedAt > rhs.updatedAt
+            }
+        }
+
+        func makeScoredMatch(procIndex: Int, sessionKey: String, session: AgentSession, pathDepth: Int) -> ScoredMatch {
+            let proc = liveProcs[procIndex]
+            let exactRem = (rememberedMap[proc.pid] == sessionKey || session.pid == proc.pid) ? 1 : 0
+            let isUnbound = (exactRem == 1) ? 2 : (pidOwnsExistingSession.contains(proc.pid) ? 0 : 1)
+            let startDelta = proc.startedAt.map { abs(session.startedAt.timeIntervalSince($0)) } ?? 999_999
+            let launchedTogether = startDelta <= 20.0 ? 1 : 0
+            return ScoredMatch(
+                procIndex: procIndex,
+                sessionKey: sessionKey,
+                exactRemembered: exactRem,
+                procIsUnboundNew: isUnbound,
+                pathDepth: pathDepth,
+                launchedTogether: launchedTogether,
+                cpu: proc.cpuPercent,
+                negStartDelta: -startDelta,
+                updatedAt: session.updatedAt
+            )
+        }
+
+        func applyScoredMatches(_ matches: [ScoredMatch]) {
+            guard !matches.isEmpty else { return }
+            let sorted = matches.sorted(by: ScoredMatch.isHigherPriority)
+            for m in sorted {
+                guard !matchedProcIndices.contains(m.procIndex),
+                      !claimedSessions.contains(m.sessionKey) else {
+                    continue
+                }
+                bind(procIndex: m.procIndex, sessionKey: m.sessionKey)
+            }
+        }
+
+        // Phase A: Pair active sessions (inProgress / needsInput) while respecting live PID ownership
+        // so two sessions in the same project never steal each other's PID, TTY, or status.
 
         // Active Tier 1: Direct PID match or explicit session ID hint (active sessions).
         for idx in liveProcs.indices {
@@ -293,74 +472,62 @@ public final class AgentCoordinator: @unchecked Sendable {
             if let hint = proc.sessionIDHint,
                !claimedSessions.contains(hint),
                let session = byID[hint],
-               !session.isSimulated,
+               Self.isEligibleForCLIProcess(session, proc: proc),
                Self.isActive(session.status) {
                 bind(procIndex: idx, sessionKey: hint)
                 continue
             }
-            if let direct = byID.first(where: { key, session in
+            let directCandidates = byID.filter { key, session in
                 !claimedSessions.contains(key)
-                    && !session.isSimulated
+                    && Self.isEligibleForCLIProcess(session, proc: proc)
                     && Self.isActive(session.status)
                     && session.pid == proc.pid
-            }) {
-                bind(procIndex: idx, sessionKey: direct.key)
+            }
+            if let bestDirect = directCandidates.max(by: { $0.value.updatedAt < $1.value.updatedAt }) {
+                bind(procIndex: idx, sessionKey: bestDirect.key)
             }
         }
 
-        // Active Tier 2: Exact normalized workspace path match (same provider, active sessions).
+        // Active Tier 2: Exact normalized workspace path match (all-pairs scored across same provider).
+        var tier2Matches: [ScoredMatch] = []
         for idx in liveProcs.indices where !matchedProcIndices.contains(idx) {
             let proc = liveProcs[idx]
             guard let procPath = normalizedProcPaths[idx] else { continue }
-            let rememberedKey = rememberedMap[proc.pid]
+            let depth = procPath.split(separator: "/").count
 
-            let candidates = byID.filter { key, session in
-                !claimedSessions.contains(key)
-                    && !session.isSimulated
-                    && Self.isActive(session.status)
-                    && session.provider == proc.provider
-                    && normalizedSessionPaths[key] == procPath
-            }
-
-            if let best = candidates.max(by: { lhs, rhs in
-                let lhsRem = (lhs.key == rememberedKey)
-                let rhsRem = (rhs.key == rememberedKey)
-                if lhsRem != rhsRem { return !lhsRem && rhsRem }
-                return lhs.value.updatedAt < rhs.value.updatedAt
-            }) {
-                bind(procIndex: idx, sessionKey: best.key)
-            }
-        }
-
-        // Active Tier 3: Ancestor / descendant workspace path match (same provider, active sessions).
-        for idx in liveProcs.indices where !matchedProcIndices.contains(idx) {
-            let proc = liveProcs[idx]
-            guard let procPath = normalizedProcPaths[idx] else { continue }
-            let rememberedKey = rememberedMap[proc.pid]
-
-            let candidates = byID.filter { key, session in
+            for (key, session) in byID {
                 guard !claimedSessions.contains(key),
-                      !session.isSimulated,
+                      Self.isEligibleForCLIProcess(session, proc: proc),
                       Self.isActive(session.status),
-                      session.provider == proc.provider,
-                      let sessPath = normalizedSessionPaths[key] else {
-                    return false
+                      normalizedSessionPaths[key] == procPath,
+                      !isReservedByAnotherUnmatchedProc(sessionKey: key, candidatePID: proc.pid) else {
+                    continue
                 }
-                return Self.isSubpath(procPath, of: sessPath) || Self.isSubpath(sessPath, of: procPath)
-            }
-
-            if let best = candidates.max(by: { lhs, rhs in
-                let lhsDepth = Self.commonPathDepth(procPath, normalizedSessionPaths[lhs.key] ?? "")
-                let rhsDepth = Self.commonPathDepth(procPath, normalizedSessionPaths[rhs.key] ?? "")
-                if lhsDepth != rhsDepth { return lhsDepth < rhsDepth }
-                let lhsRem = (lhs.key == rememberedKey)
-                let rhsRem = (rhs.key == rememberedKey)
-                if lhsRem != rhsRem { return !lhsRem && rhsRem }
-                return lhs.value.updatedAt < rhs.value.updatedAt
-            }) {
-                bind(procIndex: idx, sessionKey: best.key)
+                tier2Matches.append(makeScoredMatch(procIndex: idx, sessionKey: key, session: session, pathDepth: depth))
             }
         }
+        applyScoredMatches(tier2Matches)
+
+        // Active Tier 3: Ancestor / descendant workspace path match (all-pairs scored).
+        var tier3Matches: [ScoredMatch] = []
+        for idx in liveProcs.indices where !matchedProcIndices.contains(idx) {
+            let proc = liveProcs[idx]
+            guard let procPath = normalizedProcPaths[idx] else { continue }
+
+            for (key, session) in byID {
+                guard !claimedSessions.contains(key),
+                      Self.isEligibleForCLIProcess(session, proc: proc),
+                      Self.isActive(session.status),
+                      let sessPath = normalizedSessionPaths[key],
+                      (Self.isSubpath(procPath, of: sessPath) || Self.isSubpath(sessPath, of: procPath)),
+                      !isReservedByAnotherUnmatchedProc(sessionKey: key, candidatePID: proc.pid) else {
+                    continue
+                }
+                let depth = Self.commonPathDepth(procPath, sessPath)
+                tier3Matches.append(makeScoredMatch(procIndex: idx, sessionKey: key, session: session, pathDepth: depth))
+            }
+        }
+        applyScoredMatches(tier3Matches)
 
         // Active Tier 4: Remembered PID -> active session binding.
         for idx in liveProcs.indices where !matchedProcIndices.contains(idx) {
@@ -368,9 +535,8 @@ public final class AgentCoordinator: @unchecked Sendable {
             if let rememberedKey = rememberedMap[proc.pid],
                !claimedSessions.contains(rememberedKey),
                let session = byID[rememberedKey],
-               !session.isSimulated,
-               Self.isActive(session.status),
-               session.provider == proc.provider {
+               Self.isEligibleForCLIProcess(session, proc: proc),
+               Self.isActive(session.status) {
                 bind(procIndex: idx, sessionKey: rememberedKey)
             }
         }
@@ -378,33 +544,23 @@ public final class AgentCoordinator: @unchecked Sendable {
         // Active Tier 5: Unclaimed active session fallback for sessions without an explicit cwd
         // (e.g. brand-new transcripts with nil workspace, or Antigravity CLI transcripts whose
         // inferred workspace pointed at a sibling repo read earlier in the turn).
-        struct PairCandidate {
-            let procIndex: Int
-            let sessionKey: String
-            let sameParentBonus: Int
-            let sharedDepth: Int
-            let cpu: Double
-            let updatedAt: Date
-        }
-
-        var fallbackPairs: [PairCandidate] = []
+        var tier5Matches: [ScoredMatch] = []
         for idx in liveProcs.indices where !matchedProcIndices.contains(idx) {
             let proc = liveProcs[idx]
             let procPath = normalizedProcPaths[idx]
 
             for (key, session) in byID {
                 guard !claimedSessions.contains(key),
-                      !session.isSimulated,
+                      Self.isEligibleForCLIProcess(session, proc: proc),
                       session.pid == nil,
-                      session.provider == proc.provider,
                       Self.isActive(session.status),
-                      now.timeIntervalSince(session.updatedAt) < 900 else {
+                      now.timeIntervalSince(session.updatedAt) < 900,
+                      !isReservedByAnotherUnmatchedProc(sessionKey: key, candidatePID: proc.pid) else {
                     continue
                 }
 
                 let isAntigravityCLI = session.provider == .antigravity
                     && session.source == .transcript
-                    && (session.transcriptPath?.contains("/antigravity-ide/") != true)
                 let eligible = (session.workspacePath == nil) || isAntigravityCLI
                 guard eligible else { continue }
 
@@ -412,105 +568,76 @@ public final class AgentCoordinator: @unchecked Sendable {
                 let depth = (procPath != nil && sessPath != nil)
                     ? Self.commonPathDepth(procPath!, sessPath!)
                     : 0
-                let sameParent = depth >= 3 ? 1 : 0
-
-                fallbackPairs.append(PairCandidate(
-                    procIndex: idx,
-                    sessionKey: key,
-                    sameParentBonus: sameParent,
-                    sharedDepth: depth,
-                    cpu: proc.cpuPercent,
-                    updatedAt: session.updatedAt
-                ))
+                tier5Matches.append(makeScoredMatch(procIndex: idx, sessionKey: key, session: session, pathDepth: depth))
             }
         }
-
-        fallbackPairs.sort { lhs, rhs in
-            if lhs.sameParentBonus != rhs.sameParentBonus { return lhs.sameParentBonus > rhs.sameParentBonus }
-            if lhs.sharedDepth != rhs.sharedDepth { return lhs.sharedDepth > rhs.sharedDepth }
-            if lhs.cpu != rhs.cpu { return lhs.cpu > rhs.cpu }
-            return lhs.updatedAt > rhs.updatedAt
-        }
-
-        for pair in fallbackPairs {
-            guard !matchedProcIndices.contains(pair.procIndex),
-                  !claimedSessions.contains(pair.sessionKey) else {
-                continue
-            }
-            bind(procIndex: pair.procIndex, sessionKey: pair.sessionKey)
-        }
+        applyScoredMatches(tier5Matches)
 
         // Phase B: Pair any remaining idle processes with completed/error sessions (for Go to Terminal / TTY metadata).
 
-        // Inactive Tier 6a: Direct PID match or explicit session ID hint.
+        // Inactive Tier 6a: Direct PID match, remembered PID match, or explicit session ID hint.
         for idx in liveProcs.indices where !matchedProcIndices.contains(idx) {
             let proc = liveProcs[idx]
             if let hint = proc.sessionIDHint,
                !claimedSessions.contains(hint),
                let session = byID[hint],
-               !session.isSimulated {
+               Self.isEligibleForCLIProcess(session, proc: proc) {
                 bind(procIndex: idx, sessionKey: hint)
                 continue
             }
             if let direct = byID.first(where: { key, session in
-                !claimedSessions.contains(key) && !session.isSimulated && session.pid == proc.pid
+                !claimedSessions.contains(key)
+                    && Self.isEligibleForCLIProcess(session, proc: proc)
+                    && session.pid == proc.pid
             }) {
                 bind(procIndex: idx, sessionKey: direct.key)
-            }
-        }
-
-        // Inactive Tier 6b: Exact normalized workspace path match.
-        for idx in liveProcs.indices where !matchedProcIndices.contains(idx) {
-            let proc = liveProcs[idx]
-            guard let procPath = normalizedProcPaths[idx] else { continue }
-            let rememberedKey = rememberedMap[proc.pid]
-
-            let candidates = byID.filter { key, session in
-                !claimedSessions.contains(key)
-                    && !session.isSimulated
-                    && session.provider == proc.provider
-                    && normalizedSessionPaths[key] == procPath
-            }
-
-            if let best = candidates.max(by: { lhs, rhs in
-                let lhsRem = (lhs.key == rememberedKey)
-                let rhsRem = (rhs.key == rememberedKey)
-                if lhsRem != rhsRem { return !lhsRem && rhsRem }
-                return lhs.value.updatedAt < rhs.value.updatedAt
-            }) {
-                bind(procIndex: idx, sessionKey: best.key)
-            }
-        }
-
-        // Inactive Tier 6c: Recent ancestor/descendant workspace path match or remembered PID binding.
-        for idx in liveProcs.indices where !matchedProcIndices.contains(idx) {
-            let proc = liveProcs[idx]
-            if let procPath = normalizedProcPaths[idx] {
-                let candidates = byID.filter { key, session in
-                    guard !claimedSessions.contains(key),
-                          !session.isSimulated,
-                          session.provider == proc.provider,
-                          let sessPath = normalizedSessionPaths[key] else {
-                        return false
-                    }
-                    guard Self.isSubpath(procPath, of: sessPath) || Self.isSubpath(sessPath, of: procPath) else {
-                        return false
-                    }
-                    return now.timeIntervalSince(session.updatedAt) < 900
-                }
-                if let best = candidates.max(by: { $0.value.updatedAt < $1.value.updatedAt }) {
-                    bind(procIndex: idx, sessionKey: best.key)
-                    continue
-                }
+                continue
             }
             if let rememberedKey = rememberedMap[proc.pid],
                !claimedSessions.contains(rememberedKey),
                let session = byID[rememberedKey],
-               !session.isSimulated,
-               session.provider == proc.provider {
+               Self.isEligibleForCLIProcess(session, proc: proc) {
                 bind(procIndex: idx, sessionKey: rememberedKey)
             }
         }
+
+        // Inactive Tier 6b: Exact normalized workspace path match (all-pairs scored).
+        var tier6bMatches: [ScoredMatch] = []
+        for idx in liveProcs.indices where !matchedProcIndices.contains(idx) {
+            let proc = liveProcs[idx]
+            guard let procPath = normalizedProcPaths[idx] else { continue }
+            let depth = procPath.split(separator: "/").count
+
+            for (key, session) in byID {
+                guard !claimedSessions.contains(key),
+                      Self.isEligibleForCLIProcess(session, proc: proc),
+                      normalizedSessionPaths[key] == procPath else {
+                    continue
+                }
+                tier6bMatches.append(makeScoredMatch(procIndex: idx, sessionKey: key, session: session, pathDepth: depth))
+            }
+        }
+        applyScoredMatches(tier6bMatches)
+
+        // Inactive Tier 6c: Recent ancestor/descendant workspace path match.
+        var tier6cMatches: [ScoredMatch] = []
+        for idx in liveProcs.indices where !matchedProcIndices.contains(idx) {
+            let proc = liveProcs[idx]
+            guard let procPath = normalizedProcPaths[idx] else { continue }
+
+            for (key, session) in byID {
+                guard !claimedSessions.contains(key),
+                      Self.isEligibleForCLIProcess(session, proc: proc),
+                      let sessPath = normalizedSessionPaths[key],
+                      (Self.isSubpath(procPath, of: sessPath) || Self.isSubpath(sessPath, of: procPath)),
+                      now.timeIntervalSince(session.updatedAt) < 900 else {
+                    continue
+                }
+                let depth = Self.commonPathDepth(procPath, sessPath)
+                tier6cMatches.append(makeScoredMatch(procIndex: idx, sessionKey: key, session: session, pathDepth: depth))
+            }
+        }
+        applyScoredMatches(tier6cMatches)
 
         // Persist active PID -> session bindings and drop exited PIDs.
         let activePIDs = Set(liveProcs.map { $0.pid })
