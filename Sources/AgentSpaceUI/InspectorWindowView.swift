@@ -86,9 +86,14 @@ public struct InspectorWindowView: View {
                         Image(nsImage: ProviderIcons.appBarNSImage(
                             size: 14,
                             color: store.isGlobalTouchBarPinned
-                                ? (palette.mode == .dark ? NSColor(srgbRed: 0.043, green: 0.067, blue: 0.125, alpha: 1.0) : .white)
-                                : (palette.mode == .dark ? .white : .black),
-                            isTemplate: false
+                                ? (palette.mode == .dark
+                                    ? NSColor(srgbRed: 0.035, green: 0.082, blue: 0.141, alpha: 1.0)
+                                    : .white)
+                                : (palette.mode == .dark
+                                    ? NSColor(srgbRed: 0.941, green: 0.969, blue: 0.988, alpha: 1.0)
+                                    : NSColor(srgbRed: 0.055, green: 0.106, blue: 0.165, alpha: 1.0)),
+                            isTemplate: false,
+                            colorful: false
                         ))
                         .accessibilityHidden(true)
                         Text(store.isGlobalTouchBarPinned ? "Touch Bar On" : "Touch Bar Off")
@@ -224,12 +229,10 @@ public struct InspectorWindowView: View {
 
     private var emptyView: some View {
         VStack(spacing: 14) {
-            Image(nsImage: ProviderIcons.appBarNSImage(
-                size: 32,
-                color: palette.mode == .dark ? .lightGray : .darkGray,
-                isTemplate: false
-            ))
-            .accessibilityHidden(true)
+            Image(nsImage: ProviderIcons.appBundleIconNSImage(size: 44))
+                .interpolation(.high)
+                .frame(width: 44, height: 44)
+                .accessibilityHidden(true)
 
             Text("No active agents")
                 .font(.system(size: 16 * scale, weight: .semibold))
@@ -660,8 +663,8 @@ private struct SessionRowButton: View {
             return Color.clear
         }()
 
-        let titleColor: Color = (isSelected && palette.mode == .dark) ? Color(hex: 0xDBEAFE) : palette.textPrimary
-        let subColor: Color = (isSelected && palette.mode == .dark) ? Color(hex: 0xE5E7EB) : palette.textSecondary
+        let titleColor: Color = (isSelected && palette.mode == .dark) ? Color(hex: 0xF0F7FC) : palette.textPrimary
+        let subColor: Color = (isSelected && palette.mode == .dark) ? Color(hex: 0xDCEBF7) : palette.textSecondary
 
         Button(action: onSelect) {
             HStack(alignment: .center, spacing: 10) {

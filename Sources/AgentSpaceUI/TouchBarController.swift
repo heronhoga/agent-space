@@ -162,9 +162,9 @@ public final class TouchBarController: NSObject, NSTouchBarDelegate {
     }
 
     private func updateFoldButtonsAppearance() {
-        let fg = NSColor(srgbRed: 0.90, green: 0.92, blue: 0.96, alpha: 1.0)
-        let bg = NSColor(srgbRed: 0.110, green: 0.122, blue: 0.149, alpha: 1.0)
-        let border = NSColor(srgbRed: 0.420, green: 0.447, blue: 0.502, alpha: 1.0)
+        let fg = NSColor(srgbRed: 0.941, green: 0.969, blue: 0.988, alpha: 1.0)     // #F0F7FC
+        let bg = NSColor(srgbRed: 0.075, green: 0.118, blue: 0.180, alpha: 1.0)     // #131E2E
+        let border = NSColor(srgbRed: 0.369, green: 0.467, blue: 0.569, alpha: 1.0) // #5E7791
 
         let foldIcon = makeChevronImage(pointingRight: false, color: fg)
         let expandIcon = makeChevronImage(pointingRight: true, color: fg)
@@ -317,23 +317,23 @@ public final class TouchBarController: NSObject, NSTouchBarDelegate {
 
             if needsInputCount > 0 {
                 title = "?\(needsInputCount) · \(total) agent\(total == 1 ? "" : "s")"
-                bgColor = NSColor(srgbRed: 0.961, green: 0.620, blue: 0.043, alpha: 1.0)
-                fgColor = NSColor(srgbRed: 0.067, green: 0.094, blue: 0.153, alpha: 1.0)
+                bgColor = NSColor(srgbRed: 0.984, green: 0.749, blue: 0.141, alpha: 1.0)     // #FBBF24
+                fgColor = NSColor(srgbRed: 0.055, green: 0.106, blue: 0.165, alpha: 1.0)     // #0E1B2A
                 borderColor = bgColor
             } else if total > 0 {
                 title = activeCount > 0
                     ? "\(activeCount) active · \(total) agent\(total == 1 ? "" : "s")"
                     : "\(total) agent\(total == 1 ? "" : "s")"
-                bgColor = NSColor(srgbRed: 0.110, green: 0.122, blue: 0.149, alpha: 1.0)
-                fgColor = NSColor(srgbRed: 0.976, green: 0.980, blue: 0.988, alpha: 1.0)
+                bgColor = NSColor(srgbRed: 0.075, green: 0.118, blue: 0.180, alpha: 1.0)     // #131E2E
+                fgColor = NSColor(srgbRed: 0.941, green: 0.969, blue: 0.988, alpha: 1.0)     // #F0F7FC
                 borderColor = activeCount > 0
-                    ? NSColor(srgbRed: 0.376, green: 0.647, blue: 0.980, alpha: 1.0)
-                    : NSColor(srgbRed: 0.420, green: 0.447, blue: 0.502, alpha: 1.0)
+                    ? NSColor(srgbRed: 0.596, green: 0.808, blue: 0.996, alpha: 1.0)         // #98CEFE
+                    : NSColor(srgbRed: 0.369, green: 0.467, blue: 0.569, alpha: 1.0)         // #5E7791
             } else {
                 title = "No agents"
-                bgColor = NSColor(srgbRed: 0.110, green: 0.122, blue: 0.149, alpha: 1.0)
-                fgColor = NSColor(srgbRed: 0.976, green: 0.980, blue: 0.988, alpha: 1.0)
-                borderColor = NSColor(srgbRed: 0.420, green: 0.447, blue: 0.502, alpha: 1.0)
+                bgColor = NSColor(srgbRed: 0.075, green: 0.118, blue: 0.180, alpha: 1.0)     // #131E2E
+                fgColor = NSColor(srgbRed: 0.941, green: 0.969, blue: 0.988, alpha: 1.0)     // #F0F7FC
+                borderColor = NSColor(srgbRed: 0.369, green: 0.467, blue: 0.569, alpha: 1.0) // #5E7791
             }
 
             let summaryBtn = PaddedTouchBarButton(sessionID: nil, horizontalPadding: 12, iconSpacing: 8)
@@ -341,7 +341,7 @@ public final class TouchBarController: NSObject, NSTouchBarDelegate {
             summaryBtn.action = #selector(handleFoldToggleTap)
             summaryBtn.configure(
                 title: title,
-                icon: ProviderIcons.appBarNSImage(size: 16, color: fgColor, isTemplate: needsInputCount > 0),
+                icon: ProviderIcons.appBarNSImage(size: 16, color: fgColor, isTemplate: false, colorful: needsInputCount == 0),
                 font: NSFont.systemFont(ofSize: 12, weight: .semibold),
                 backgroundColor: bgColor,
                 foregroundColor: fgColor,
@@ -354,17 +354,17 @@ public final class TouchBarController: NSObject, NSTouchBarDelegate {
         }
 
         if currentSessions.isEmpty {
-            let fg = NSColor(srgbRed: 0.976, green: 0.980, blue: 0.988, alpha: 1.0)
+            let fg = NSColor(srgbRed: 0.941, green: 0.969, blue: 0.988, alpha: 1.0)
             let emptyBtn = PaddedTouchBarButton(sessionID: nil, horizontalPadding: 13, iconSpacing: 8)
             emptyBtn.target = self
             emptyBtn.action = #selector(handleEmptyOpenTap)
             emptyBtn.configure(
                 title: "No agents",
-                icon: ProviderIcons.appBarNSImage(size: 16, color: fg, isTemplate: false),
+                icon: ProviderIcons.appBarNSImage(size: 16, color: fg, isTemplate: false, colorful: true),
                 font: NSFont.systemFont(ofSize: 12, weight: .semibold),
-                backgroundColor: NSColor(srgbRed: 0.110, green: 0.122, blue: 0.149, alpha: 1.0),
+                backgroundColor: NSColor(srgbRed: 0.075, green: 0.118, blue: 0.180, alpha: 1.0),
                 foregroundColor: fg,
-                borderColor: NSColor(srgbRed: 0.420, green: 0.447, blue: 0.502, alpha: 1.0),
+                borderColor: NSColor(srgbRed: 0.369, green: 0.467, blue: 0.569, alpha: 1.0),
                 borderWidth: 1.0
             )
             emptyBtn.setAccessibilityLabel("No active agents. Open AgentSpace")
@@ -387,23 +387,23 @@ public final class TouchBarController: NSObject, NSTouchBarDelegate {
 
         switch session.status {
         case .needsInput:
-            bgColor = NSColor(srgbRed: 0.961, green: 0.620, blue: 0.043, alpha: 1.0)
-            fgColor = NSColor(srgbRed: 0.067, green: 0.094, blue: 0.153, alpha: 1.0)
+            bgColor = NSColor(srgbRed: 0.984, green: 0.749, blue: 0.141, alpha: 1.0)     // #FBBF24
+            fgColor = NSColor(srgbRed: 0.055, green: 0.106, blue: 0.165, alpha: 1.0)     // #0E1B2A
             borderColor = bgColor
             borderWidth = 1.5
         case .inProgress:
-            bgColor = NSColor(srgbRed: 0.110, green: 0.122, blue: 0.149, alpha: 1.0)
-            fgColor = NSColor(srgbRed: 0.976, green: 0.980, blue: 0.988, alpha: 1.0)
-            borderColor = NSColor(srgbRed: 0.376, green: 0.647, blue: 0.980, alpha: 1.0)
+            bgColor = NSColor(srgbRed: 0.075, green: 0.118, blue: 0.180, alpha: 1.0)     // #131E2E
+            fgColor = NSColor(srgbRed: 0.941, green: 0.969, blue: 0.988, alpha: 1.0)     // #F0F7FC
+            borderColor = NSColor(srgbRed: 0.596, green: 0.808, blue: 0.996, alpha: 1.0) // #98CEFE
             borderWidth = 1.5
         case .completed:
-            bgColor = NSColor(srgbRed: 0.110, green: 0.122, blue: 0.149, alpha: 1.0)
-            fgColor = NSColor(srgbRed: 0.976, green: 0.980, blue: 0.988, alpha: 1.0)
-            borderColor = NSColor(srgbRed: 0.204, green: 0.827, blue: 0.600, alpha: 1.0)
+            bgColor = NSColor(srgbRed: 0.075, green: 0.118, blue: 0.180, alpha: 1.0)     // #131E2E
+            fgColor = NSColor(srgbRed: 0.941, green: 0.969, blue: 0.988, alpha: 1.0)     // #F0F7FC
+            borderColor = NSColor(srgbRed: 0.537, green: 1.000, blue: 0.945, alpha: 1.0) // #89FFF1
             borderWidth = 1.0
         case .error:
-            bgColor = NSColor(srgbRed: 0.498, green: 0.114, blue: 0.114, alpha: 1.0)
-            fgColor = NSColor(srgbRed: 0.996, green: 0.886, blue: 0.886, alpha: 1.0)
+            bgColor = NSColor(srgbRed: 0.388, green: 0.102, blue: 0.176, alpha: 1.0)     // #631A2D
+            fgColor = NSColor(srgbRed: 0.996, green: 0.804, blue: 0.827, alpha: 1.0)     // #FECDD3
             borderColor = fgColor
             borderWidth = 1.25
         }

@@ -156,7 +156,7 @@ func runCoreChecks(tempDir: URL) throws {
     )
 
     // Verify AppVersion resolution from fallback and from an enclosing .app Info.plist (including via symlink).
-    try check(AppVersion.defaultShortVersion == "1.1.0", "Default version is 1.1.0")
+    try check(AppVersion.defaultShortVersion == "1.2.0", "Default version is 1.2.0")
     try check(AppVersion.current.shortDisplay == "v\(AppVersion.defaultShortVersion)", "AppVersion shortDisplay formats as vX.Y.Z")
     let fakeBundle = tempDir.appendingPathComponent("TestApp.app", isDirectory: true)
     let fakeContents = fakeBundle.appendingPathComponent("Contents", isDirectory: true)
@@ -605,6 +605,18 @@ func runInteractiveUIClickThrough(tempDir: URL) throws {
     try check(cornerAlpha < 0.05 && topRightAlpha < 0.05, "Retina app icon has transparent outer margins on both left and right edges (not cropped)")
     try check(bottomRightTileAlpha > 0.9 && topRightTileAlpha > 0.9, "Retina app icon tile fills both upper-right and lower-right quadrants")
 
+    // Verify the three-tier stacked brand capsules (#98CEFE sky blue, #89FFF1 aqua mint) render in the app icon.
+    var hasSkyBlue = false
+    var hasAquaMint = false
+    for y in 0..<iconRep.pixelsHigh {
+        for x in 0..<iconRep.pixelsWide {
+            guard let c = iconRep.colorAt(x: x, y: y), c.alphaComponent > 0.9 else { continue }
+            if c.redComponent > 0.55 && c.redComponent < 0.65 && c.greenComponent > 0.76 && c.greenComponent < 0.86 && c.blueComponent > 0.95 { hasSkyBlue = true }
+            if c.redComponent > 0.48 && c.redComponent < 0.60 && c.greenComponent > 0.95 && c.blueComponent > 0.90 { hasAquaMint = true }
+        }
+    }
+    try check(hasSkyBlue && hasAquaMint, "App bundle icon renders sky blue (#98CEFE) and aqua mint (#89FFF1) stacked capsules")
+
     // Verify Antigravity brand badge is colorful (red/orange, green, and blue pixels present).
     let agImg = ProviderIcons.brandBadgeImage(for: .antigravity, size: 64)
     guard let agTiff = agImg.tiffRepresentation,
@@ -830,6 +842,9 @@ if CommandLine.arguments.count >= 3 && CommandLine.arguments[1] == "--snapshot" 
                 }
             }
         }
+
+        // Snapshot app bundle icon at 512px for visual inspection.
+        try? ProviderIcons.writeAppBundleIconPNG(to: outDir.appendingPathComponent("app-icon.png"), pointSize: 256, scaleFactor: 2)
 
         // Snapshot Antigravity brand badge at 256px for visual inspection.
         let agBadge = ProviderIcons.brandBadgeImage(for: .antigravity, size: 256)

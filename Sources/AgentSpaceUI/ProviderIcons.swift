@@ -142,17 +142,33 @@ public enum ProviderIcons {
         return img
     }
 
+    // Exact three-tier stacked capsule brand mark palette from agent-space_logo.png.
+    private static let logoSky = CGColor(srgbRed: 0.596, green: 0.808, blue: 0.996, alpha: 1.0)  // #98CEFE
+    private static let logoAqua = CGColor(srgbRed: 0.537, green: 1.000, blue: 0.945, alpha: 1.0) // #89FFF1
+
     public static func appBarNSImage(
         size: CGFloat = 18,
         color: NSColor = .labelColor,
-        isTemplate: Bool = true
+        isTemplate: Bool = true,
+        colorful: Bool? = nil
     ) -> NSImage {
+        let useColor = colorful ?? !isTemplate
         let img = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-            drawAppTouchBarGlyph(in: ctx, rect: rect, color: color.cgColor, colorfulChips: !isTemplate)
+            drawAppTouchBarGlyph(in: ctx, rect: rect, color: color.cgColor, colorfulChips: useColor)
             return true
         }
         img.isTemplate = isTemplate
+        return img
+    }
+
+    public static func appBundleIconNSImage(size: CGFloat = 40) -> NSImage {
+        let img = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            drawAppBundleIcon(in: ctx, size: min(rect.width, rect.height))
+            return true
+        }
+        img.isTemplate = false
         return img
     }
 
@@ -231,58 +247,62 @@ public enum ProviderIcons {
         let radius = tileRect.width * 0.225
 
         let tilePath = CGPath(roundedRect: tileRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        ctx.saveGState()
         ctx.addPath(tilePath)
-        ctx.setFillColor(CGColor(srgbRed: 0.075, green: 0.086, blue: 0.110, alpha: 1.0))
-        ctx.fillPath()
+        ctx.clip()
+
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bgColors: [CGColor] = [
+            CGColor(srgbRed: 0.059, green: 0.106, blue: 0.176, alpha: 1.0), // #0F1B2D
+            CGColor(srgbRed: 0.086, green: 0.153, blue: 0.251, alpha: 1.0)  // #162740
+        ]
+        if let grad = CGGradient(colorsSpace: colorSpace, colors: bgColors as CFArray, locations: [0.0, 1.0]) {
+            ctx.drawLinearGradient(
+                grad,
+                start: CGPoint(x: tileRect.midX, y: tileRect.maxY),
+                end: CGPoint(x: tileRect.midX, y: tileRect.minY),
+                options: []
+            )
+        } else {
+            ctx.setFillColor(bgColors[0])
+            ctx.fill(tileRect)
+        }
+        ctx.restoreGState()
 
         ctx.addPath(tilePath)
-        ctx.setStrokeColor(CGColor(srgbRed: 0.24, green: 0.28, blue: 0.36, alpha: 1.0))
-        ctx.setLineWidth(max(1.0, s * 0.016))
-        ctx.strokePath()
-
-        let barW = tileRect.width * 0.78
-        let barH = tileRect.height * 0.28
-        let barRect = CGRect(
-            x: tileRect.midX - barW / 2,
-            y: tileRect.midY - barH / 2,
-            width: barW,
-            height: barH
-        )
-        let barRadius = barH * 0.32
-        let barPath = CGPath(roundedRect: barRect, cornerWidth: barRadius, cornerHeight: barRadius, transform: nil)
-        ctx.addPath(barPath)
-        ctx.setFillColor(CGColor(srgbRed: 0.02, green: 0.025, blue: 0.035, alpha: 1.0))
-        ctx.fillPath()
-        ctx.addPath(barPath)
-        ctx.setStrokeColor(CGColor(srgbRed: 0.38, green: 0.65, blue: 0.98, alpha: 0.85))
+        ctx.setStrokeColor(CGColor(srgbRed: 0.169, green: 0.267, blue: 0.400, alpha: 1.0)) // #2B4466
         ctx.setLineWidth(max(1.0, s * 0.018))
         ctx.strokePath()
 
-        let pad = barH * 0.20
-        let chipH = barH - pad * 2
-        let gap = pad * 0.72
-        let innerW = barW - pad * 2 - gap * 2
-        let w1 = innerW * 0.36
-        let w2 = innerW * 0.34
-        let w3 = innerW - w1 - w2
-        let chip1 = CGRect(x: barRect.minX + pad, y: barRect.minY + pad, width: w1, height: chipH)
-        let chip2 = CGRect(x: chip1.maxX + gap, y: barRect.minY + pad, width: w2, height: chipH)
-        let chip3 = CGRect(x: chip2.maxX + gap, y: barRect.minY + pad, width: w3, height: chipH)
+        // Proportions normalized directly from the 3-tier stacked capsule mark (262x244 stack in agent-space_logo.png).
+        // CoreGraphics bitmap coordinates are unflipped (y=0 at bottom, y=maxY at top).
+        let unit = (tileRect.width * 0.72) / 262.0
+        let stackH = 244.0 * unit
+        let pillH = 72.0 * unit
+        let gap = 14.0 * unit
+        let bottomY = tileRect.midY - stackH / 2.0
+        let midY = bottomY + pillH + gap
+        let topY = midY + pillH + gap
 
-        let chip1Path = CGPath(roundedRect: chip1, cornerWidth: chipH * 0.28, cornerHeight: chipH * 0.28, transform: nil)
-        ctx.addPath(chip1Path)
-        ctx.setFillColor(CGColor(srgbRed: 0.745, green: 0.310, blue: 0.165, alpha: 1.0))
-        ctx.fillPath()
+        let tiers: [(width: CGFloat, y: CGFloat, color: CGColor)] = [
+            (110.0 * unit, topY, logoSky),    // Top short sky capsule (#98CEFE)
+            (181.0 * unit, midY, logoAqua),   // Middle aqua mint capsule (#89FFF1)
+            (262.0 * unit, bottomY, logoSky)  // Bottom wide sky capsule (#98CEFE)
+        ]
 
-        let chip2Path = CGPath(roundedRect: chip2, cornerWidth: chipH * 0.28, cornerHeight: chipH * 0.28, transform: nil)
-        ctx.addPath(chip2Path)
-        ctx.setFillColor(CGColor(srgbRed: 0.114, green: 0.306, blue: 0.847, alpha: 1.0))
-        ctx.fillPath()
-
-        let chip3Path = CGPath(roundedRect: chip3, cornerWidth: chipH * 0.28, cornerHeight: chipH * 0.28, transform: nil)
-        ctx.addPath(chip3Path)
-        ctx.setFillColor(CGColor(srgbRed: 0.051, green: 0.510, blue: 0.400, alpha: 1.0))
-        ctx.fillPath()
+        let pillRadius = pillH / 2.0
+        for tier in tiers {
+            let rect = CGRect(
+                x: tileRect.midX - tier.width / 2.0,
+                y: tier.y,
+                width: tier.width,
+                height: pillH
+            )
+            let path = CGPath(roundedRect: rect, cornerWidth: pillRadius, cornerHeight: pillRadius, transform: nil)
+            ctx.addPath(path)
+            ctx.setFillColor(tier.color)
+            ctx.fillPath()
+        }
     }
 
     private static func drawAppTouchBarGlyph(in ctx: CGContext, rect: CGRect, color: CGColor, colorfulChips: Bool) {
@@ -291,31 +311,19 @@ public enum ProviderIcons {
         ctx.translateBy(x: rect.minX, y: rect.minY)
         ctx.scaleBy(x: scale, y: scale)
 
-        ctx.setStrokeColor(color)
-        ctx.setLineWidth(1.8)
+        // Three-tier stacked capsule pyramid in unflipped 24x24 space (top tier at higher y).
+        let pills: [(CGRect, CGColor)] = [
+            (CGRect(x: 7.59, y: 16.01, width: 8.82, height: 5.77), colorfulChips ? logoSky : color),
+            (CGRect(x: 4.75, y: 9.11, width: 14.51, height: 5.77), colorfulChips ? logoAqua : color),
+            (CGRect(x: 1.50, y: 2.22, width: 21.00, height: 5.77), colorfulChips ? logoSky : color)
+        ]
 
-        let outer = CGPath(roundedRect: CGRect(x: 2.0, y: 6.5, width: 20.0, height: 11.0), cornerWidth: 3.0, cornerHeight: 3.0, transform: nil)
-        ctx.addPath(outer)
-        ctx.strokePath()
-
-        let leftChip = CGPath(roundedRect: CGRect(x: 4.6, y: 9.2, width: 5.4, height: 5.6), cornerWidth: 1.5, cornerHeight: 1.5, transform: nil)
-        ctx.addPath(leftChip)
-        if colorfulChips {
-            ctx.setFillColor(CGColor(srgbRed: 0.92, green: 0.48, blue: 0.32, alpha: 1.0))
-        } else {
-            ctx.setFillColor(color)
-        }
-        ctx.fillPath()
-
-        let secondChip = CGPath(roundedRect: CGRect(x: 11.6, y: 9.2, width: 4.8, height: 5.6), cornerWidth: 1.5, cornerHeight: 1.5, transform: nil)
-        ctx.addPath(secondChip)
-        if colorfulChips {
-            ctx.setFillColor(CGColor(srgbRed: 0.38, green: 0.65, blue: 0.98, alpha: 1.0))
+        for (pillRect, fillColor) in pills {
+            let r = min(pillRect.width, pillRect.height) / 2.0
+            let path = CGPath(roundedRect: pillRect, cornerWidth: r, cornerHeight: r, transform: nil)
+            ctx.addPath(path)
+            ctx.setFillColor(fillColor)
             ctx.fillPath()
-        } else {
-            ctx.setStrokeColor(color)
-            ctx.setLineWidth(1.5)
-            ctx.strokePath()
         }
 
         ctx.restoreGState()
